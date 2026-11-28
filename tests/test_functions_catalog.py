@@ -84,3 +84,22 @@ class MechanicalFunctionCatalogTests(TestCase):
         self.assertEqual(
             infer_functions("Collect rainwater.\nFilter debris: sieve | mesh"), ()
         )
+
+    def test_pronoun_requires_a_grounded_cable_and_debris_must_be_named(self):
+        cable = "A clip that grips charging cables and routes them off the desk."
+        rows = infer_functions(cable)
+        self.assertEqual(
+            [(row.name, row.phrase) for row in rows],
+            [
+                ("Grip a cable", "grips charging cables"),
+                ("Route a cable", "grips charging cables and routes them"),
+            ],
+        )
+        for brief in (
+            "The device grips charging cables and routes the paperwork.",
+            "A desk organizer should collect water and guide them.",
+            "A gutter should catch rainfall and keep people out.",
+            "Catch rainfall without keeping leaves out.",
+        ):
+            with self.subTest(brief=brief):
+                self.assertEqual(infer_functions(brief), ())

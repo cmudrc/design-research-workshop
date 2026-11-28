@@ -17,7 +17,7 @@ from .critique import (
     propose,
 )
 from .evidence import brainstorm_evidence, sheller_evidence, truss_evidence
-from .functions_catalog import infer_functions
+from .functions_catalog import OWN_CHART_REQUEST, match_functions
 from .laptop import CHOOSE, LAPTOP_TASK, LaptopPolicy
 
 
@@ -28,11 +28,11 @@ def _matches(expression: str):
 
 _chart_line = re.compile(r"^([^:\n|]{1,80}):[ \t]*(.*\|.*)$", re.M)
 _ideation = _matches(
-    r"\b(brainstorm(?:ing)?|ideate|ideation|(?:suggest|generate|give me) (?:\w+ ){0,3}(?:concepts|ideas)|"
+    r"\b(brainstorm(?:ing)?|ideate|ideation|(?:suggest|generate|give me|show me) (?:\w+ ){0,3}(?:concepts|ideas|designs|options|alternatives)|"
     r"(?:show|build|make|create|draw) (?:me )?(?:a |the )?(?:function |morphological )?chart)\b"
 )
 _sheller_action = re.compile(
-    r"\b(review|critique|evaluate|assess|check|audit|what.s missing|"
+    r"\b(review|critique|evaluate|assess|check|audit|focus|what.s missing|"
     r"revise|improve|amend|update|rework|apply|propose)\b",
     re.I,
 )
@@ -59,10 +59,10 @@ def _sheller_role(prompt: str):
 
 def _brainstorm_edit(prompt: str) -> bool:
     # A newly named design brief starts its own conversation scope.
-    if _new_design.search(prompt) or (_ideation(prompt) and infer_functions(prompt)):
+    if _new_design.search(prompt) or (_ideation(prompt) and match_functions(prompt)):
         return False
     if re.search(
-        r"^brief:|\b(?:ideas?|concepts?|designs?|solutions?|ways) (?:for|to) "
+        r"^brief:|\b(?:ideas?|concepts?|designs?|solutions?|options?|alternatives?|ways) (?:for|to) "
         r"(?!(?:it|that|this|the same|those|these)\b)",
         prompt,
         re.I | re.M,
@@ -79,7 +79,7 @@ def _chart_edit(prompt: str) -> bool:
             _ideation(line) for line in prompt.splitlines() if "|" not in line
         )
     if (
-        infer_functions(prompt)
+        (match_functions(prompt) or OWN_CHART_REQUEST.search(prompt))
         and not _ideation(prompt)
         and not _new_design.search(prompt)
     ):
@@ -122,17 +122,37 @@ def _open_brainstorm(turn: Turn) -> Content:
     prompts = [m["content"] for m in turn.history if m["role"] == "user"] + [
         turn.prompt
     ]
+    # A supplied chart defines its own functions. Prose from earlier turns can
+    # establish catalog rows, which the participant can then override by name.
+    first_chart = next(
+        (i for i, prompt in enumerate(prompts) if _chart_line.search(prompt)),
+        len(prompts),
+    )
+    matches = (
+        ()
+        if OWN_CHART_REQUEST.search("\n".join(prompts[first_chart:]))
+        else match_functions("\n".join(prompts[:first_chart]))
+    )
+    if first_chart == len(prompts) and len(matches) < 2:
+        question = "Which functions and mechanism options should the concepts combine?"
+        if matches:
+            question = f"I recognized “{matches[0].phrase}”. What other job should the device do?"
+        return {
+            "brief": prompts[0].strip(),
+            "question": question,
+            "format": "You can supply your own options with a row such as 'Collect water: tray | gutter'.",
+        }
+
     sources: dict[str, dict[str, str]] = {}
+    for match in matches:
+        chart[match.name] = list(match.options)
+        sources[match.name] = {
+            "source": "workshop catalog",
+            "matched_phrase": match.phrase,
+        }
     title = ""
     controls: list[str] = []
     for prompt in prompts:
-        if not chart and not _chart_line.search(prompt):
-            for match in infer_functions(prompt):
-                chart[match.name] = list(match.options)
-                sources[match.name] = {
-                    "source": "workshop catalog",
-                    "matched_phrase": match.phrase,
-                }
         supplied: set[str] = set()
         for line in prompt.splitlines():
             line = line.strip()
@@ -149,20 +169,19 @@ def _open_brainstorm(turn: Turn) -> Content:
             elif line.casefold().startswith("brief:"):
                 title = line.partition(":")[2].strip()
             elif line:
-                controls.append(line)
+                # Function evidence such as "Keep leaves out" is part of the
+                # brief. A separate "Keep the slotted grate" controls selection.
+                control = OWN_CHART_REQUEST.sub(" ", line)
+                for match in matches:
+                    control = control.replace(match.phrase, " ")
+                controls.append(control)
                 if not title:
                     title = line
-    if not chart:
-        return {
-            "brief": title,
-            "question": "Which functions and mechanism options should the concepts combine?",
-            "format": "Use one line per function, for example 'Collect water: tray | gutter'.",
-        }
     brief = DesignBrief(
         title or "Your design brief", title or "Combine the supplied options.", chart
     )
     result = _brainstorm_result(
-        brief, turn, "\n".join(controls) or "Generate concepts."
+        brief, turn, "\n".join(controls).strip() or "Generate concepts."
     )
     result["chart"] = {
         name: {"options": options, **sources[name]} for name, options in chart.items()
@@ -276,7 +295,7 @@ def workshop_rules() -> tuple[Rule, ...]:
                 peanut.BRAINSTORM_SYSTEM,
             ),
             follow_up=_matches(
-                r"\b(review|critique|revise|improve|amend|update|rework|apply|cleanout|cleaning access|"
+                r"\b(review|critique|assess|check|evaluate|audit|focus|revise|improve|amend|update|rework|apply|cleanout|cleaning access|rinse|wash|"
                 r"kernel protection|whole kernels|feed control)\b"
             ),
         ),
@@ -289,7 +308,7 @@ def workshop_rules() -> tuple[Rule, ...]:
             systems=(truss.TRUSS_SYSTEM,),
             protocol=_truss_protocol,
             follow_up=_matches(
-                r"\b(lightest|lighter|weight|safest|safer|stiffest|stiffer|stiffness|deflection|displacement|mass|safety margin|factor of safety|safety factor|fos|cap it|limit it|\d+(?:\.\d+)?\s*kg)\b"
+                r"\b(lightest|lighter|weight|safest|safer|stiffest|stiffer|stiffness|deflection|displacement|mass|safety margin|factor of safety|safety factor|fos|cap it|limit it|\d+(?:\.\d+)?\s*(?:kg|kilos?|kilograms?))\b"
             ),
         ),
         Rule(
@@ -327,7 +346,7 @@ def workshop_rules() -> tuple[Rule, ...]:
                     bool(
                         re.search(r"\b(?:design|devise|invent|sketch)\b", prompt, re.I)
                     )
-                    and bool(infer_functions(prompt))
+                    and bool(match_functions(prompt))
                 )
             ),
             follow_up=_chart_edit,

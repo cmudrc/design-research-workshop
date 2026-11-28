@@ -96,6 +96,73 @@ class ShellerRuleTests(TestCase):
             ]
         )
 
+    def test_cleaning_only_paraphrases_constrain_the_critic_and_next_revision(self):
+        for prompt in (
+            "Review only how easy it will be to rinse out after use.",
+            "Check it only for cleanup.",
+            "Focus only on cleanout.",
+            "Assess only how easy the sheller is to wash, not kernel protection.",
+            "Review only both kernel protection and cleaning access, but skip kernel protection.",
+        ):
+            with self.subTest(prompt=prompt):
+                chat = WorkshopPyBot().session()
+                seed = chat.reply(
+                    "Propose a peanut sheller with rubbing plates and a tilted screen."
+                ).content
+                review = chat.reply(prompt).content
+                self.assertEqual(review["criteria"], ["cleaning access"])
+                self.assertEqual(
+                    review["evidence_status"], {"Cleaning access": "missing"}
+                )
+                self.assertEqual(review["concept"], seed)
+                revised = chat.reply("Revise it.").content
+                self.assertEqual(
+                    revised, {**seed, "cleaning_access": CLEANING["Tilted screen"]}
+                )
+
+    def test_unknown_review_scope_holds_revision_until_the_participant_chooses(self):
+        for prompt, assessed in [
+            ("Review only whether the rollers are too noisy.", []),
+            ("Check it for cleaning cost only.", []),
+            ("Review only cleaning access and bearing life.", ["cleaning access"]),
+        ]:
+            with self.subTest(prompt=prompt):
+                chat = WorkshopPyBot().session()
+                seed = chat.reply(
+                    "Propose a peanut sheller with a hinged press and a tilted screen."
+                ).content
+                review = chat.reply(prompt).content
+                self.assertEqual(review["criteria"], assessed)
+                self.assertTrue(review["question"])
+                self.assertTrue(review["unassessed"])
+                self.assertFalse(review["approved"])
+                self.assertEqual(review["revision_goals"], [])
+                self.assertEqual(review["concept"], seed)
+                self.assertEqual(chat.reply("Review it again.").content, review)
+                self.assertEqual(
+                    chat.reply("Go ahead and apply the changes.").content, review
+                )
+                chosen = chat.reply("Review cleaning access.").content
+                self.assertEqual(chosen["criteria"], ["cleaning access"])
+                self.assertEqual(chosen["concept"], seed)
+                self.assertEqual(
+                    chat.reply("Revise it.").content,
+                    {**seed, "cleaning_access": CLEANING["Tilted screen"]},
+                )
+
+    def test_bare_criterion_answers_an_unresolved_scope_question(self):
+        chat = WorkshopPyBot().session()
+        seed = chat.reply(
+            "Propose a peanut sheller with rub plates and a sieve."
+        ).content
+        chat.reply("Check its noise only.")
+        selected = chat.reply("Feed control, please.").content
+        self.assertEqual(selected["concept"], seed)
+        self.assertEqual(selected["evidence_status"], {"Feed control": "missing"})
+        revised = chat.reply("Apply the changes.").content
+        self.assertEqual(revised["cleaning_access"], seed["cleaning_access"])
+        self.assertNotEqual(revised["feed_control"], seed["feed_control"])
+
     def test_critic_distinguishes_an_existing_provision_from_a_request_or_absence(self):
         review = respond_sheller(
             "Review a roller sheller with an adjustable gap and removable sieve and tray.",

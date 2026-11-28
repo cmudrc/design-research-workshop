@@ -27,9 +27,16 @@ class FunctionMatch:
 
 
 _ARTICLE = r"(?:(?:the|a|an|any|some|its|their)\s+)?"
-_WATER = r"(?:rain\s?water|water|runoff|run-off|meltwater|condensate|drips)"
+_WATER = r"(?:rain\s?water|rainfall|water|runoff|run-off|meltwater|condensate|drips)"
 _PANEL = r"(?:(?:drawing|display|flat|wooden)\s+)?(?:panels?|boards?)"
 _PART = r"(?:(?:small|loose|flat)\s+)?(?:workpieces?|parts?|blanks?)"
+
+_DEBRIS = (
+    r"(?:(?:fallen|coarse|floating|loose)\s+)?(?:debris|leaves|particles|sediment)"
+)
+_CABLE = rf"{_ARTICLE}(?:(?:charging|power|USB)\s+)?(?:cables?|cords?)"
+_GRIP_CABLE = rf"(?:grip(?:s|ping)?|hold(?:s|ing)?|secur(?:e|es|ing))\s+{_CABLE}"
+_ROUTE = r"(?:rout(?:e|es|ing)|guid(?:e|es|ing))"
 
 # Each rule requires both an operation and its physical object.
 _ROWS = (
@@ -45,8 +52,8 @@ _ROWS = (
     ),
     (
         "Filter debris",
-        rf"(?:filter(?:s|ing)?|screen(?:s|ing)?|strain(?:s|ing)?)\s+(?:out\s+)?{_ARTICLE}"
-        r"(?:(?:fallen|coarse|floating|loose)\s+)?(?:debris|leaves|particles|sediment)",
+        rf"(?:(?:filter(?:s|ing)?|screen(?:s|ing)?|strain(?:s|ing)?)\s+(?:out\s+)?{_ARTICLE}{_DEBRIS}"
+        rf"|keep(?:s|ing)?\s+{_ARTICLE}{_DEBRIS}\s+out)",
         ("Perforated basket", "Removable mesh screen", "Slotted grate"),
     ),
     (
@@ -78,6 +85,17 @@ _ROWS = (
         ("Edge fence", "Corner nest", "Adjustable pin stops"),
     ),
     (
+        "Grip a cable",
+        _GRIP_CABLE,
+        ("Flexible slotted clip", "Hook-and-loop strap", "Snap-shut retainer"),
+    ),
+    (
+        "Route a cable",
+        # A coordinated pronoun gets its object from the immediately preceding grip phrase.
+        rf"(?:{_ROUTE}\s+{_CABLE}|{_GRIP_CABLE}\s+(?:and|then)\s+{_ROUTE}\s+(?:it|them))",
+        ("Curved surface channel", "Cable guide ring", "Pass-through grommet"),
+    ),
+    (
         "Move packages",
         rf"(?:mov(?:e|es|ing)|transport(?:s|ing)?|convey(?:s|ing)?)\s+{_ARTICLE}"
         r"(?:(?:small|packed|loaded)\s+)?(?:boxes|packages|totes|cartons)",
@@ -94,7 +112,7 @@ _CATALOG = tuple(
     (name, re.compile(rf"\b(?:{expression})\b", re.I), options)
     for name, expression, options in _ROWS
 )
-_OWN_CHART = re.compile(
+OWN_CHART_REQUEST = re.compile(
     r"\b(?:(?:do not|don['’]t|never)\s+(?:infer|suggest|supply|provide|generate|guess)\s+"
     r"(?:(?:a|the|any|new|mechanism)\s+)*(?:chart|mechanisms?|options?|functions?)"
     r"|(?:I(?:'ll| will) (?:supply|provide)|ask me for)\s+(?:(?:my|the|a|own)\s+)*"
@@ -112,16 +130,11 @@ _ALTERNATIVE = re.compile(r"\s*,?\s*(?:or|versus|vs\.?)\s*(?:to\s+)?", re.I)
 _EXPLICIT_ROW = re.compile(r"^\s*[^:|\n]+:[^\n]*\|")
 
 
-def infer_functions(text: str) -> tuple[FunctionMatch, ...]:
-    """Return evidenced starter rows, or an empty tuple when a chart is needed.
-
-    Explicit chart rows are input data and remain outside this suggestion pass.
-    A request to supply one's own chart and a single matching function both
-    leave the selection of functions and options to the participant.
-    """
+def match_functions(text: str) -> tuple[FunctionMatch, ...]:
+    """Find affirmative physical functions, retaining single matches for clarification."""
     if not isinstance(text, str):
         raise ValueError("Supply the design brief as text.")
-    if _OWN_CHART.search(text):
+    if OWN_CHART_REQUEST.search(text):
         return ()
     # Remove chart rows, retaining the exact spelling of every prose line.
     prose = "\n".join(
@@ -152,4 +165,10 @@ def infer_functions(text: str) -> tuple[FunctionMatch, ...]:
                 rows.pop(row.name, None)
             elif i not in alternatives:
                 rows.setdefault(row.name, row)
-    return tuple(rows.values()) if len(rows) >= 2 else ()
+    return tuple(rows.values())
+
+
+def infer_functions(text: str) -> tuple[FunctionMatch, ...]:
+    """Suggest a complete starter chart only when two distinct functions are grounded."""
+    matches = match_functions(text)
+    return matches if len(matches) >= 2 else ()

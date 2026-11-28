@@ -23,6 +23,7 @@ class NotebookTests(TestCase):
                 "Cleaning access [unrecognized]",
                 "Critic: Approved",
                 "Next change, still unapplied",
+                "Criteria reviewed: cleaning access",
             ),
             "planar_truss_react.ipynb": (
                 "Reported design:",

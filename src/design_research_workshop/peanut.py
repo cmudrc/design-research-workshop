@@ -347,6 +347,8 @@ _FOCUS_WORDS = {
     "kernel protection": (
         "kernel protection",
         "protect kernels",
+        "protects kernels",
+        "keeps kernels intact",
         "protect the kernels",
         "whole kernels",
         "intact kernels",
@@ -358,6 +360,12 @@ _FOCUS_WORDS = {
     ),
     "cleaning access": (
         "cleaning",
+        "cleaning access",
+        "clean",
+        "wash",
+        "wash out",
+        "rinse",
+        "rinse out",
         "cleanout",
         "clean out",
         "cleanability",
@@ -393,6 +401,92 @@ def _words(text: str) -> str:
 def _first_mention(words: str, phrases: Sequence[str]) -> int:
     positions = [words.find(_words(phrase)) for phrase in phrases]
     return min((i for i in positions if i >= 0), default=-1)
+
+
+_CRITERION_ALIASES = {
+    phrase: name for name, phrases in _FOCUS_WORDS.items() for phrase in phrases
+}
+_LIMIT = re.compile(r"(?<!not )\b(?:only|just|solely|exclusively)\b", re.I)
+_SCOPE_ACTION = re.compile(
+    r"\b(?:review|check|assess|evaluate|audit|critique|revise|improve|focus)\b",
+    re.I,
+)
+_REVIEW_OBJECT = re.compile(
+    r"^\s*(?:(?:my|the|this|our|that|a)\s+)?"
+    r"(?:it|this|that|(?:peanut )?sheller|design|proposal|concept)[, ]+"
+    r"(?:(?:but )?(?:only|just|solely|exclusively) )?(?:for|on)\s+",
+    re.I,
+)
+
+
+def _limited_scope(
+    prompt: str, *, reviewing: bool, requested_choice: bool = False
+) -> tuple[str, str] | None:
+    """Isolate a restricted review request from descriptions of the concept."""
+    for sentence in re.finditer(r"[^.;!?\n]+", prompt):
+        text = sentence[0]
+        action = _SCOPE_ACTION.search(text)
+        limit = _LIMIT.search(text)
+        if not limit and not (action and requested_choice):
+            continue
+        if not action and (
+            not reviewing
+            or (text[: limit.start()].strip() and text[limit.end() :].strip())
+        ):
+            continue
+        start = action.end() if action else 0
+        obj = _REVIEW_OBJECT.match(text[start:])
+        if obj:
+            start += obj.end()
+        scope = _LIMIT.sub("", text[start:]).strip(" ,")
+        # A budget limits the number of changes, not the set of criteria.
+        if scope.casefold() in {"it", "this", "the design"} or re.fullmatch(
+            r"(?:it )?(?:with )?(?:one|1) change", scope, re.I
+        ):
+            continue
+        context = prompt[: sentence.start() + start] + prompt[sentence.end() :]
+        return scope, context
+    return None
+
+
+def _limited_criteria(scope: str) -> tuple[list[str], list[str]]:
+    """Match complete requested checks. An unfamiliar qualifier requires a choice."""
+    names, unknown = [], []
+    excluded = set()
+    for part in re.split(
+        r"\s*(?:,|&|\b(?:and|plus|as well as|but)\b)\s*", scope, flags=re.I
+    ):
+        words = _words(part).strip()
+        if re.fullmatch(
+            r"(?:with )?(?:one|1) change(?: per (?:round|revision))?", words
+        ):
+            continue
+        if not words:
+            continue
+        negative = re.match(
+            r"(?:not|skip|omit|exclude|ignore|without|do not (?:review|check)) (?:the )?",
+            words,
+        )
+        if negative:
+            excluded.add(_CRITERION_ALIASES.get(words[negative.end() :]))
+            continue
+        descriptor = re.sub(
+            r"^(?:for |its |the |on |both |also )*(?:how easy (?:it|the sheller) (?:will be|is) to |"
+            r"how (?:well|easily) (?:it|the sheller) |whether (?:it|the sheller) |ease of )?"
+            r"(?:the |its )?",
+            "",
+            words,
+        )
+        descriptor = re.sub(
+            r" (?:after use|after each use|afterwards|please)$", "", descriptor
+        )
+        name = _CRITERION_ALIASES.get(descriptor)
+        if name:
+            if name not in names:
+                names.append(name)
+        else:
+            unknown.append(words)
+    return [name for name in names if name not in excluded], unknown
 
 
 def _unknown_focus(prompt: str) -> list[str]:
@@ -582,7 +676,7 @@ def _review_directives(words: str) -> tuple[list[str], list[str], list[str]]:
             continue
         before = words[:position]
         if re.search(
-            r"\b(?:skip|ignore|omit|exclude|leave out|do not (?:review|check|assess))\s*(?:the)?$",
+            r"\b(?:not|instead of|rather than|skip|ignore|omit|exclude|leave out|do not (?:review|check|assess))\s*(?:the)?$",
             before,
         ):
             excluded.append(name)
@@ -650,17 +744,37 @@ def respond_sheller(
     else:
         seed = DEFAULT_CONCEPT
     prompt, written = _written_provisions(prompt)
+    awaiting_scope = "question" in context and "available_criteria" in context
+    limited = _limited_scope(prompt, reviewing=role == "critic" or awaiting_scope)
+    if awaiting_scope and limited is None:
+        # A bare criterion answers the critic's question. A request to apply an
+        # unresolved review has no agreed revision goals.
+        choice = _words(prompt).strip()
+        chosen = _CRITERION_ALIASES.get(choice.removesuffix(" please"))
+        if chosen:
+            limited = (chosen, "")
+            role = "critic"
+        elif role == "propose" or re.fullmatch(
+            r"(?:please )?(?:review|assess|check|evaluate|audit)(?: (?:it|that|this|again))*",
+            choice,
+        ):
+            return dict(context)
+        else:
+            limited = _limited_scope(prompt, reviewing=True, requested_choice=True)
+    design_text = limited[1] if limited else prompt
     concept = {
-        **asdict(_concept_from_text(prompt, seed, propose=role == "propose")),
+        **asdict(_concept_from_text(design_text, seed, propose=role == "propose")),
         **written,
     }
     words = _words(prompt)
-    mentioned, excluded, later = _review_directives(words)
-    prior_criteria = context.get("criteria") or DEFAULT_CRITERIA
-    names = (
-        mentioned
-        if " only " in words and mentioned
-        else list(
+    if limited:
+        mentioned, unknown = _limited_criteria(limited[0])
+        names = mentioned
+    else:
+        mentioned, excluded, later = _review_directives(words)
+        prior_criteria = context.get("criteria") or DEFAULT_CRITERIA
+        unknown = _unknown_focus(prompt)
+        names = list(
             dict.fromkeys(
                 [
                     *mentioned,
@@ -673,30 +787,29 @@ def respond_sheller(
                 ]
             )
         )
-    )
-    if not names:
-        raise ValueError("Choose at least one remaining sheller review criterion.")
-    criteria = _review_order(names, None)
     budget = (
         1
         if " one change " in words
-        else context.get("changes_per_revision", len(criteria))
+        else context.get("changes_per_revision", max(1, len(names)))
     )
-    unknown = _unknown_focus(prompt)
-    if unknown:
+    if unknown or (limited and not names):
         scoped = _review_order(mentioned, None) if mentioned else []
-        review = (
+        feedback = (
             review_provisions(
                 concept, scoped, changes_per_revision=budget, revise_unrecognized=False
-            )
+            )["feedback"]
             if scoped
-            else {"feedback": "", "revision_goals": []}
+            else ""
         )
-        remaining = f"A separate check is needed for {', '.join(unknown)}."
+        remaining = (
+            f"A separate check is needed for {', '.join(unknown)}." if unknown else ""
+        )
+        question = "Which sheller criterion should I review? Choose kernel protection, cleaning access, or feed control."
         return {
-            **review,
             "approved": False,
-            "feedback": " ".join(filter(None, [review["feedback"], remaining])),
+            "feedback": " ".join(filter(None, [feedback, remaining])),
+            "question": " ".join(filter(None, [remaining, question])),
+            "revision_goals": [],
             "unassessed": unknown,
             "available_criteria": list(REVIEW_CRITERIA),
             "concept": concept,
@@ -707,6 +820,9 @@ def respond_sheller(
             },
             "changes_per_revision": budget,
         }
+    if not names:
+        raise ValueError("Choose at least one remaining sheller review criterion.")
+    criteria = _review_order(names, None)
     if role == "critic":
         review = review_provisions(
             concept, criteria, changes_per_revision=budget, revise_unrecognized=False

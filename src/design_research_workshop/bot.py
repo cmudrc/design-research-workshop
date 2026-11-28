@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from .evidence import compare_results
+from .evidence import compare_results, concept_numbers, explain_concepts
 
 Content = dict[str, object]
 Message = Mapping[str, str]
@@ -29,7 +29,7 @@ _EXPLAIN = re.compile(
 
 
 def _is_explanation(prompt: str) -> bool:
-    return bool(_EXPLAIN.fullmatch(_words(prompt)))
+    return bool(_EXPLAIN.fullmatch(_words(prompt)) or concept_numbers(prompt))
 
 
 def _design_history(messages: Sequence[Message]) -> tuple[Message, ...]:
@@ -254,7 +254,10 @@ class WorkshopPyBot:
                     {"question": "Which design case should we run first?"},
                     names,
                 )
-            if _words(messages[last]["content"]).startswith("what changed"):
+            question = messages[last]["content"]
+            if numbers := concept_numbers(question):
+                evidence = explain_concepts(result, numbers)
+            elif _words(question).removeprefix("please ").startswith("what changed"):
                 # Only compare two recorded results within the current task.
                 previous = next(
                     (
@@ -265,6 +268,8 @@ class WorkshopPyBot:
                     None,
                 )
                 evidence = compare_results(result, previous)
+            elif "question" in result:
+                evidence = {"explanation": result["question"]}
             elif active.explain:
                 evidence = active.explain(result)
             else:

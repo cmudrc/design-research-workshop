@@ -235,3 +235,77 @@ class BrainstormTests(TestCase):
             1,
         )
         self.assertFalse(wants_more("Try more variety."))
+
+    def test_unfamiliar_briefs_use_the_requested_count_and_source_phrases(self):
+        from design_research_workshop import WorkshopPyBot
+
+        session = WorkshopPyBot().session()
+        gutter = session.reply(
+            "Give me three designs for a gutter attachment that catches rainfall and keeps leaves out."
+        ).content
+        self.assertEqual(len(gutter["concepts"]), 3)
+        self.assertEqual(
+            {name: row["matched_phrase"] for name, row in gutter["chart"].items()},
+            {"Collect water": "catches rainfall", "Filter debris": "keeps leaves out"},
+        )
+        cables = session.reply(
+            "Give me two options for a clip-on desk accessory that grips charging cables and routes them away from the edge."
+        ).content
+        self.assertEqual(len(cables["concepts"]), 2)
+        self.assertEqual(set(cables["chart"]), {"Grip a cable", "Route a cable"})
+        for idea in cables["concepts"]:
+            for function, option in idea.items():
+                row = cables["chart"][function]
+                self.assertIn(option, row["options"])
+                self.assertEqual(row["source"], "workshop catalog")
+
+    def test_a_second_job_completes_a_partial_brief_and_preserves_its_controls(self):
+        from design_research_workshop import WorkshopPyBot
+
+        session = WorkshopPyBot().session()
+        initial = "Suggest two ideas for a gutter that catches rainfall."
+        ask = session.reply(initial).content
+        self.assertIn("catches rainfall", ask["question"])
+        self.assertNotIn("chart", ask)
+        ready = session.reply("Keep leaves out.").content
+        self.assertEqual(ready["brief"], initial)
+        self.assertEqual(len(ready["concepts"]), 2)
+        self.assertEqual(
+            ready["chart"]["Filter debris"]["matched_phrase"], "Keep leaves out"
+        )
+        edited = session.reply("Filter debris: brush | scoop").content
+        self.assertEqual(
+            edited["chart"]["Collect water"], ready["chart"]["Collect water"]
+        )
+        self.assertEqual(edited["chart"]["Filter debris"]["source"], "participant")
+
+    def test_instructor_chart_preference_survives_a_clarification(self):
+        from design_research_workshop import WorkshopPyBot
+
+        session = WorkshopPyBot().session()
+        ask = session.reply(
+            "Brainstorm a gutter attachment. I will provide my own chart."
+        ).content
+        self.assertIn("question", ask)
+        ask = session.reply("It should catch rainfall and filter debris.").content
+        self.assertIn("question", ask)
+        ready = session.reply("Intercept runoff: cup | bowl").content
+        self.assertEqual(set(ready["chart"]), {"Intercept runoff"})
+        self.assertEqual(ready["chart"]["Intercept runoff"]["source"], "participant")
+
+    def test_participant_can_replace_the_catalog_chart_after_seeing_its_suggestions(
+        self,
+    ):
+        from design_research_workshop import WorkshopPyBot
+
+        session = WorkshopPyBot().session()
+        initial = session.reply(
+            "Brainstorm a gutter attachment that collects rainwater and filters debris."
+        ).content
+        self.assertEqual(len(initial["chart"]), 2)
+        owned = session.reply(
+            "Use my own chart.\nCapture runoff: basin | barrel"
+        ).content
+        self.assertEqual(set(owned["chart"]), {"Capture runoff"})
+        self.assertEqual(owned["chart"]["Capture runoff"]["source"], "participant")
+        self.assertEqual(len(owned["concepts"]), 2)

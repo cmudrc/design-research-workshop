@@ -8,6 +8,7 @@ from design_research_workshop.truss import (
     ADD,
     COMPARE,
     DEFLECTION,
+    FEASIBILITY,
     INSPECT,
     MASS,
     SAFETY,
@@ -158,6 +159,75 @@ class TrussRuleTests(TestCase):
             too_light["least_mass_kg_meeting_fos_floor"],
             min(c["mass_kg"] for c in layouts),
         )
+
+    def test_feasibility_request_checks_both_bounds_without_a_ranking_goal(self):
+        design = TrussDesign(center_joint=True)
+        request = (
+            "Keep the truss below 60 kilos and make sure the factor of safety "
+            "never dips below 2.2."
+        )
+        with workshop_client() as client, truss_agent(client, design) as agent:
+            result = agent.run(request)
+        self.assertTrue(result.success, result.error)
+        report = result.final_output
+        self.assertEqual(report["objective"], FEASIBILITY)
+        self.assertEqual(report["status"], "no feasible completion")
+        self.assertTrue(report["strict_mass_cap"])
+        self.assertFalse(report["strict_fos_floor"])
+        self.assertEqual(report["min_fos"], 2.2)
+        self.assertEqual([t.tool_name for t in result.tool_results], [INSPECT, COMPARE])
+        self.assertFalse(design.state.members)
+        relaxed = truss_reply("Use a 75 kilogram cap.", previous=report)
+        self.assertLessEqual(relaxed["mass_kg"], 75)
+        self.assertGreaterEqual(relaxed["factor_of_safety"], 2.2)
+        self.assertEqual(relaxed["objective"], FEASIBILITY)
+
+    def test_comparisons_distinguish_inclusive_strict_and_alternative_bounds(self):
+        old = TrussBrief(DEFLECTION)
+        for text, strict_mass, strict_fos in (
+            ("mass < 60kg and FoS >= 2", True, False),
+            ("60 kilos or less, with a safety factor above 2", False, True),
+            ("mass ≤ 60 kg and FoS greater than or equal to 2", False, False),
+            ("at least 2 safety factor and a 60 kg cap", False, False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    TrussBrief.from_text(text, previous=old),
+                    TrussBrief(DEFLECTION, 60, 2, strict_mass, strict_fos),
+                )
+        for text in (
+            "Find the safest truss under 60 kg or with a factor of safety above 2.",
+            "Minimize mass with a factor of safety of at least 2 psi.",
+            "Find the lightest truss that must not weigh less than 60 kg.",
+            "Do not keep the truss under 60 kg.",
+            "Find the lightest truss that can't weigh less than 60 kg.",
+            "Maximize safety factor with no less than 60 kg.",
+            "Avoid a truss weighing under 60 kg and maximize its safety factor.",
+            "Keep the truss from weighing less than 60 kg and use at least 2.2 safety factor.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(truss_reply(text)["status"], "clarification needed")
+
+    def test_structured_agent_task_does_not_drop_an_unrepresented_constraint(self):
+        tasks = [
+            {"brief": "Find the lightest truss.", "max_mass_kg": 20},
+            {"objective": MASS, "load_n": 2000},
+            {"objective": MASS, "max_mass_kg": 60, "strict_mass_cap": "false"},
+            {"target_members": [[0, 1]], "max_mass_kg": 20},
+        ]
+        with workshop_client() as client:
+            for task in tasks:
+                design = TrussDesign(center_joint=True)
+                with self.subTest(task=task), truss_agent(client, design) as agent:
+                    result = agent.run(json.dumps(task))
+                    self.assertTrue(result.success, result.error)
+                    self.assertEqual(
+                        result.final_output["status"], "clarification needed"
+                    )
+                    self.assertEqual(
+                        [t.tool_name for t in result.tool_results], [INSPECT]
+                    )
+                    self.assertFalse(design.state.members)
 
     def test_existing_edits_change_the_best_available_completion(self):
         design = TrussDesign(center_joint=True)

@@ -143,6 +143,38 @@ class ConversationTests(TestCase):
         records = [tuple(row.items()) for row in first + second + third]
         self.assertEqual(len(set(records)), 9)
 
+    def test_numbered_questions_use_the_latest_batch_and_preserve_followups(self):
+        session = WorkshopPyBot().session()
+        first = session.reply(
+            "Give me three jar opener ideas, function by function."
+        ).content
+        comparison = session.reply("Compare ideas 1 and 3.").content["evidence"]
+        a, _, b = first["concepts"]
+        self.assertEqual(
+            comparison["shared_mechanisms"], {k: a[k] for k in a if a[k] == b[k]}
+        )
+        self.assertEqual(
+            comparison["different_mechanisms"],
+            {k: {"idea 1": a[k], "idea 3": b[k]} for k in a if a[k] != b[k]},
+        )
+        self.assertIn("1 to 3", session.reply("Explain idea 4.").content["question"])
+        self.assertIn("question", session.reply("Compare ideas 1 and 1.").content)
+        second = session.reply("Give me two more ideas.").content
+        self.assertTrue(
+            all(idea not in first["concepts"] for idea in second["concepts"])
+        )
+        detail = session.reply("Why did you pick concept #2?").content["evidence"]
+        self.assertEqual(detail["mechanisms"], second["concepts"][1])
+        self.assertEqual(detail["selection_trace"], second["trace"][1])
+        self.assertIn("changes", session.reply("Please, what changed?").content)
+
+    def test_numbered_questions_do_not_cross_tasks(self):
+        session = WorkshopPyBot().session()
+        session.reply("Give me two ideas for a jar opener.")
+        session.reply("Find the lightest truss.")
+        self.assertIn("question", session.reply("Explain idea 2.").content)
+        self.assertIn("members", session.reply("Why?").content["evidence"])
+
     def test_terminal_json_is_readable_by_programs(self):
         result = subprocess.run(
             [

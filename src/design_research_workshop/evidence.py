@@ -2,10 +2,82 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .bot import Content
+
+
+_CONCEPT_QUESTION = re.compile(
+    r"(?:please )?(?:(?:why(?: did you (?:pick|choose))?|explain) (?:idea|concept) "
+    r"#?(?P<one>[0-9]{1,6})|compare (?:ideas?|concepts?) #?(?P<left>[0-9]{1,6}) "
+    r"(?:and|with|to|vs\.?) (?:(?:idea|concept) )?#?(?P<right>[0-9]{1,6}))[.?!]?",
+    re.IGNORECASE,
+)
+
+
+def concept_numbers(prompt: str) -> tuple[int, ...]:
+    """One-based references in a question about the latest brainstorm batch."""
+    match = _CONCEPT_QUESTION.fullmatch(" ".join(prompt.split()))
+    return tuple(int(v) for v in match.groups() if v is not None) if match else ()
+
+
+def explain_concepts(result: Content, numbers: tuple[int, ...]) -> Content:
+    """Read the selected rows and selection trace from the recorded batch."""
+    rows = result.get("concepts")
+    if (
+        not isinstance(rows, list)
+        or not rows
+        or not all(isinstance(row, dict) for row in rows)
+    ):
+        return {
+            "question": "Generate a batch of concepts first, then choose an idea number."
+        }
+    if any(number < 1 or number > len(rows) for number in numbers):
+        return {
+            "question": f"Choose an idea number from 1 to {len(rows)} in the latest batch."
+        }
+
+    first = rows[numbers[0] - 1]
+    if len(numbers) == 1:
+        trace = result.get("trace") or []
+        step = next(
+            (s for s in trace if isinstance(s, dict) and s.get("idea") == numbers[0]),
+            None,
+        )
+        explanation = (
+            f"Idea {numbers[0]} combines the recorded mechanisms for each function."
+        )
+        evidence = {"mechanisms": first}
+        if step is not None:
+            evidence["selection_trace"] = step
+            evidence["strategy"] = result.get("strategy")
+            new = step.get("new_functions")
+            if new:
+                explanation += f" It introduced a new mechanism for {', '.join(new)}."
+            elif new == []:
+                explanation += " Every mechanism had appeared in an earlier idea."
+        return {"explanation": explanation, "evidence": evidence}
+
+    second = rows[numbers[1] - 1]
+    if numbers[0] == numbers[1]:
+        return {"question": "Choose two different idea numbers to compare."}
+    if first.keys() != second.keys():
+        return {
+            "question": "Choose two concepts described by the same set of functions."
+        }
+    shared = {fn: option for fn, option in first.items() if option == second[fn]}
+    changed = {
+        fn: {f"idea {numbers[0]}": option, f"idea {numbers[1]}": second[fn]}
+        for fn, option in first.items()
+        if option != second[fn]
+    }
+    return {
+        "explanation": f"Ideas {numbers[0]} and {numbers[1]} use different mechanisms for "
+        f"{len(changed)} of {len(first)} functions.",
+        "evidence": {"shared_mechanisms": shared, "different_mechanisms": changed},
+    }
 
 
 def _record(result: Content) -> Content:
@@ -159,6 +231,8 @@ def truss_evidence(result: Content) -> Content:
             )
         if qualifying is not None:
             sentence += f" The lightest layout satisfying the safety floor weighed {qualifying:.2f} kg."
+    elif objective == "feasibility":
+        sentence = "The solver found a layout that meets the requested bounds. The displayed example has the lowest mass among the qualifying layouts."
     else:
         sentence = f"The {objective} objective selected a layout with {len(result['members'])} members from the designs that met the bounds."
     evidence = {

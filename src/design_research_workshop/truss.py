@@ -27,12 +27,13 @@ ADD = "truss.add_member"
 MASS = "minimum mass"
 SAFETY = "maximum factor of safety"
 DEFLECTION = "minimum deflection"
-GOALS = (MASS, SAFETY, DEFLECTION)
+FEASIBILITY = "feasibility"
+GOALS = (MASS, SAFETY, DEFLECTION, FEASIBILITY)
 GOAL_PROMPT = (
     "This exercise uses four fixed joints on a 10 m span, one 1,000 N downward "
     "load plus self-weight, and uniform member stock. Choose minimum mass, maximum factor of safety, "
     "or minimum deflection. You can also specify a mass limit in kg "
-    "or a minimum factor of safety."
+    "or a minimum factor of safety. To check feasibility, give both bounds."
 )
 # Match objective phrases with their requested direction.
 _LOW = r"(?:minimi[sz](?:e|ing)|reduc(?:e|ing)|lower(?:ing)?|min|minimum|low|lowest|smallest|least|less)"
@@ -50,7 +51,8 @@ _UNSUPPORTED = re.compile(
     rf"\b(?:cost|price|cheapest|heaviest|heavier|"
     rf"{_HIGH}{_PREFIX}(?:mass|weight|deflection|displacement)|"
     rf"(?:minimi[sz](?:e|ing)|reduc(?:e|ing)|lower(?:ing)?|lowest){_PREFIX}(?:{_FOS}|stiffness)|"
-    rf"at least as stiff|as stiff as|not|never|don['’]t)\b"
+    rf"at least as stiff|as stiff as|no|not|never|cannot|without|avoid|avoiding|"
+    rf"reject|exclude|excluding|forbid|prevent|from (?:weighing|being|falling|dipping|going))\b"
 )
 # Additional design requirements must not silently disappear when an objective
 # matches. The workshop varies member connectivity on a fixed analysis model.
@@ -72,26 +74,38 @@ _OTHER_OBJECTIVE = re.compile(
     r"\b(?:maximi[sz](?:e|ing)|minimi[sz](?:e|ing)|increas(?:e|ing)|reduc(?:e|ing))\b"
 )
 _NUMBER = r"(?<![-−.\d])(?P<value>\d+(?:\.\d+)?)"
+_KG = r"(?:kg|kilos?|kilograms?)"
+_AT_MOST = (
+    r"(?:at most|at or below|no more than|not more than|up to|"
+    r"(?:must not|cannot|do not|does not|never) exceeds?)"
+)
+_AT_LEAST = (
+    r"(?:at least|no (?:less|lower) than|at or above|(?:not|never) below|"
+    r"(?:must not|cannot|does not|never) (?:drop|drops|dip|dips|fall|falls|go|goes) below)"
+)
 _MASS_CAP = re.compile(
-    rf"\b(?:(?P<strict>under|below|less than)|at most|no more than|not more than|do not exceed|up to|"
+    rf"\b(?:(?P<strict>under|below|less than)|{_AT_MOST}|"
     rf"max(?:imum)?(?: (?:mass|weight))?(?: of)?|cap (?:it|the (?:mass|weight)) at|"
-    rf"(?:mass|weight) (?:cap|limit|budget)(?: of| is| to| at)?)\s+{_NUMBER}\s*(?:kg|kilograms?)\b"
+    rf"(?:mass|weight) (?:cap|limit|budget)(?: of| is| to| at)?)\s+{_NUMBER}\s*{_KG}\b"
 )
 _SAFETY_FLOOR = re.compile(
-    rf"\b(?:{_FOS}\s+(?:of\s+)?(?:(?P<strict>above|over|greater than)|at least|no less than)|"
-    rf"minimum {_FOS}(?: of)?)\s+{_NUMBER}\b"
+    rf"\b(?:{_FOS}\s+(?:(?:of|is|must be|must stay|stays?)\s+)?"
+    rf"(?:(?P<strict>above|over|greater than)|{_AT_LEAST})|"
+    rf"(?:min|minimum) {_FOS}(?: of)?|{_FOS} floor(?: of)?)\s+{_NUMBER}\b"
 )
 _MASS_SUFFIX = re.compile(
-    rf"\b{_NUMBER}\s*(?:kg|kilograms?) (?:mass |weight )?(?:limit|cap|budget)\b"
+    rf"\b{_NUMBER}\s*{_KG} (?:(?:mass |weight )?(?:limit|cap|budget)|or less|maximum|max)\b"
 )
 _SAFETY_SUFFIX = re.compile(
-    rf"\b(?:(?P<strict>above|over)|at least|no less than)\s+{_NUMBER}\s+(?:{_FOS})\b"
+    rf"\b(?:(?P<strict>above|over|greater than)|{_AT_LEAST})\s+{_NUMBER}\s+(?:{_FOS})\b"
 )
 _CLEAR_MASS = re.compile(
-    r"\b(?:remove|drop|lift|clear) (?:the )?(?:mass|weight) (?:limit|cap|budget)\b"
+    r"\b(?:(?:remove|drop|lift|clear|ignore) (?:the )?|no |without (?:a |the )?)"
+    r"(?:mass|weight) (?:limit|cap|budget)\b"
 )
 _CLEAR_FOS = re.compile(
-    rf"\b(?:remove|drop|clear) (?:the )?(?:minimum {_FOS}|{_FOS} (?:limit|floor))\b"
+    rf"\b(?:(?:remove|drop|clear|ignore) (?:the )?|no |without (?:a |the )?)"
+    rf"(?:minimum {_FOS}|{_FOS} (?:limit|floor))\b"
 )
 
 
@@ -106,6 +120,10 @@ class TrussBrief:
     def __post_init__(self) -> None:
         if self.objective not in GOALS:
             raise ValueError(GOAL_PROMPT)
+        if not isinstance(self.strict_mass_cap, bool) or not isinstance(
+            self.strict_fos_floor, bool
+        ):
+            raise ValueError("Use true or false for strict bound flags.")
         if (
             type(self.min_fos) not in (int, float)
             or not math.isfinite(self.min_fos)
@@ -125,10 +143,19 @@ class TrussBrief:
     def from_text(cls, text: str, *, previous: TrussBrief | None = None) -> TrussBrief:
         """Read an objective or revise the bounds of a prior truss brief."""
         text = re.sub(r"(?<=\w)[-‐‑](?=[a-z])", " ", text.casefold())
-        text = text.replace(">=", " at least ").replace("≥", " at least ")
-        text = text.replace("<=", " at most ").replace("≤", " at most ")
+        text = re.sub(r"\bcan['’]t\b", "cannot", text)
+        text = re.sub(r"n['’]t\b", " not", text)
+        text = re.sub(r">=|≥|\bgreater than or equal to\b", " at least ", text)
+        text = re.sub(r"<=|≤|\bless than or equal to\b", " at most ", text)
+        text = text.replace(">", " greater than ").replace("<", " less than ")
+        text = re.sub(r"\s+", " ", text)
         mass = _MASS_CAP.search(text) or _MASS_SUFFIX.search(text)
         safety = _SAFETY_FLOOR.search(text) or _SAFETY_SUFFIX.search(text)
+        if safety and re.match(
+            r"\s*(?:%|(?:percent|kg|kilos?|kilograms?|pounds?|lbs?|mm|cm|k?n|[kmg]?pa|psi)\b)",
+            text[safety.end() :],
+        ):
+            raise ValueError("Give the factor of safety as a ratio without units.")
         clear_mass = _CLEAR_MASS.search(text)
         clear_fos = _CLEAR_FOS.search(text)
         # Ignore bounds while identifying the objective. Any leftover number
@@ -137,6 +164,10 @@ class TrussBrief:
         for clause in (mass, safety, clear_mass, clear_fos):
             if clause:
                 objective_text = objective_text.replace(clause[0], "", 1)
+        if re.search(r"\b(?:or|either)\b", objective_text):
+            raise ValueError(
+                "I compare one set of requirements at a time. Which alternative should I evaluate first?"
+            )
         if re.search(r"\d", objective_text) or _UNSUPPORTED.search(objective_text):
             raise ValueError(GOAL_PROMPT)
         found = [
@@ -152,11 +183,13 @@ class TrussBrief:
             raise ValueError(GOAL_PROMPT)
         if (
             not found
-            and previous
             and any((mass, safety, clear_mass, clear_fos))
             and not re.search(rf"\b(?:{_LOW}|{_HIGH})\b", objective_text)
         ):
-            found = [previous.objective]
+            if previous:
+                found = [previous.objective]
+            elif mass and safety:
+                found = [FEASIBILITY]
         if len(found) != 1:
             raise ValueError(GOAL_PROMPT)
 
@@ -201,6 +234,8 @@ class TrussBrief:
                 MASS: layout["mass_kg"],
                 SAFETY: -layout["factor_of_safety"],
                 DEFLECTION: layout["max_deflection_mm"],
+                # For a feasibility request, show the lightest qualifying witness.
+                FEASIBILITY: layout["mass_kg"],
             }[self.objective]
             return (
                 round(metric, 9),
@@ -422,6 +457,15 @@ def truss_action(prompt: str) -> dict[str, object]:
 
     # Older notebooks and callers can still request a specific member list.
     if "target_members" in task:
+        if task.keys() - {"target_members", "try_first"}:
+            return _action(
+                "final_answer",
+                {
+                    "status": "clarification needed",
+                    "message": "Choose a target member list or ask the solver to find a layout meeting the design requirements.",
+                },
+                "Ask which design task to run before editing the truss.",
+            )
         if len(states) == 1 and attempted is not None:
             return _add_action(
                 attempted, "Check the proposed first member against the grammar."
@@ -438,12 +482,22 @@ def truss_action(prompt: str) -> dict[str, object]:
         )
 
     try:
-        if "objective" in task:
-            brief = TrussBrief(
-                **{f.name: task[f.name] for f in fields(TrussBrief) if f.name in task}
-            )
+        options = {k: v for k, v in task.items() if k != "try_first"}
+        if "brief" in options:
+            if len(options) != 1 or not isinstance(options["brief"], str):
+                raise ValueError(
+                    "Give the full request in the brief, or use structured objective and bound fields."
+                )
+            brief = TrussBrief.from_text(options["brief"])
         else:
-            brief = TrussBrief.from_text(task.get("brief", ""))
+            extra = options.keys() - {f.name for f in fields(TrussBrief)}
+            if extra:
+                raise ValueError(
+                    f"The truss exercise cannot evaluate {', '.join(sorted(extra))}. {GOAL_PROMPT}"
+                )
+            if "objective" not in options:
+                raise ValueError(GOAL_PROMPT)
+            brief = TrussBrief(**options)
     except ValueError as error:
         return _action(
             "final_answer",
