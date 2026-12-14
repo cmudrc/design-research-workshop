@@ -356,6 +356,13 @@ _FOCUS_WORDS = {
         "kernel damage",
         "kernel breakage",
         "kernels whole",
+        "peanuts whole",
+        "nuts whole",
+        "whole peanuts",
+        "peanuts intact",
+        "broken kernels",
+        "broken peanuts",
+        "come out in pieces",
         "reduce breakage",
     ),
     "cleaning access": (
@@ -384,6 +391,16 @@ _FOCUS_WORDS = {
         "pod flow",
         "feed rate",
         "flow of pods",
+        "too many pods",
+        "lot of pods",
+        "pods at once",
+        "bog down",
+        "bogs down",
+        "rollers jam",
+        "rollers stall",
+        "overfeeding",
+        "overloading",
+        "overload",
     ),
 }
 
@@ -405,6 +422,10 @@ def _first_mention(words: str, phrases: Sequence[str]) -> int:
 
 _CRITERION_ALIASES = {
     phrase: name for name, phrases in _FOCUS_WORDS.items() for phrase in phrases
+}
+_FOCUS_PATTERNS = {
+    name: re.compile(r"\b(?:" + "|".join(sorted(cues, key=len, reverse=True)) + r")\b")
+    for name, cues in _FOCUS_WORDS.items()
 }
 _LIMIT = re.compile(r"(?<!not )\b(?:only|just|solely|exclusively)\b", re.I)
 _SCOPE_ACTION = re.compile(
@@ -487,6 +508,173 @@ def _limited_criteria(scope: str) -> tuple[list[str], list[str]]:
         else:
             unknown.append(words)
     return [name for name in names if name not in excluded], unknown
+
+
+_REVIEW_QUESTION = re.compile(
+    r"(?:why (?:did (?:you|the critic) (?:flag|reject|question|accept|approve|prioritize)"
+    r"|(?:was|is) .+ (?:flagged|rejected|missing|unrecognized|accepted|approved))"
+    r"|what (?:do|did) (?:you|the critic) think (?:of|about)"
+    r"|(?:what|which) (?:evidence|provision|feature) (?:was|is|did))\b"
+)
+_TRIAL_QUESTION = re.compile(
+    r"\b(?:how|what) (?:can|would|should|could|do) (?:we|i|you) "
+    r"(?:test|measure|verify|count|record|compare)\b"
+)
+_ACCESS_QUESTION = re.compile(
+    r"(?:where .*\b(?:shells?|bits|chips|debris|residue|fragments?|dust)\b"
+    r"|how (?:can|could|would|should|do) (?:we|i|you) .*\b(?:reach|access|get to|clean out)\b"
+    r".*\b(?:that|there|it|spot|area|seam|rim|edge|tray|sieve|screen|chute)\b)"
+)
+_EFFECT_QUESTION = re.compile(
+    r"(?:why|how) (?:would|does|will|could) (?:that|this|it|the change) (?:help|work)\b"
+)
+_DEBRIS_TRAPS = {
+    "Tilted screen": "the lower edge where the screen meets its frame",
+    "Hand-shaken sieve": "the seam where the sieve mesh meets the rim",
+    "Hand-cranked air separator": "the outlet edge of the discharge chute above the tray",
+}
+_EFFECTS = {
+    "kernel protection": "Limiting compression for each pod size could reduce kernel breakage. Check for unshelled pods as well.",
+    "cleaning access": "Removable parts expose the edges where shell fragments could collect.",
+    "feed control": "Metering limits how many pods reach the {crack} at once. Smaller loads could reduce stalling. Compare jams per equal batch to check.",
+}
+_TRIALS = {
+    "kernel protection": "Use equal batches grouped by pod size. Count whole kernels and unshelled pods per batch at each setting. For the fraction broken, divide the weight of broken kernels by the weight of all recovered kernels.",
+    "cleaning access": "Run equal batches through both designs. Time access to the separator and tray, then weigh residue left after the same cleaning procedure.",
+    "feed control": "Keep the input batch and operating time fixed. Count pods per interval and record jams to compare the consistency of delivery.",
+}
+
+
+def review_question(prompt: str) -> bool:
+    words = _words(prompt).strip()
+    return bool(
+        _REVIEW_QUESTION.match(words)
+        or _TRIAL_QUESTION.search(words)
+        or _ACCESS_QUESTION.match(words)
+        or _EFFECT_QUESTION.match(words)
+    )
+
+
+def _test_criteria(words: str, trial: re.Match, result: dict) -> list[str]:
+    """Use the review only for an implicit subject. Don't substitute it for an unknown test."""
+    target = words[trial.end() :].strip()
+    target = re.sub(
+        r"^(?:it|(?:this|that|the)(?: design| sheller| change)?)\b", "", target
+    ).strip()
+    if target not in {"", "next", "first"} and not re.match(
+        r"to (?:see|tell|decide|find out) which\b", target
+    ):
+        names, unknown = _limited_criteria(target)
+        return [] if unknown else names
+    context = words[: trial.start()].strip()
+    if re.search(r"\b(?:gaps?|roller spacing|plate spacing|press stops?)\b", context):
+        return ["kernel protection"]
+    if context not in {"", "please", "so"}:
+        requested, _, _ = _review_directives(context)
+        return requested
+    if result.get("unassessed"):
+        return []
+    return result.get("criteria") or list(REVIEW_CRITERIA)
+
+
+def _explain_access(design: dict, *, location: bool) -> dict:
+    separator = design["separate"]
+    trap = _DEBRIS_TRAPS[separator]
+    if location:
+        explanation = f"Shell fragments could collect at {trap}. Check for residue there after a batch."
+    elif WASH.field in design and WASH.accepts(design):
+        explanation = f"The proposal says “{design[WASH.field]}” Check that removal exposes {trap} for brushing."
+    else:
+        explanation = (
+            f"Add a removable mount so a brush can reach {trap}. {CLEANING[separator]}"
+        )
+    return {
+        "explanation": explanation,
+        "evidence": {"separator": separator, "cleaning_access": design.get(WASH.field)},
+    }
+
+
+def answer_review_question(prompt: str, result: dict) -> dict:
+    """Connect a question to the provisions in the most recent review or proposal."""
+    design = result.get("concept", result)
+    if not isinstance(design, dict) or any(
+        design.get(field) not in choices for field, choices in _MECHANISMS.items()
+    ):
+        return {"question": "Which sheller design should we review first?"}
+    words = _words(prompt)
+    requested, _, _ = _review_directives(words)
+    words = words.strip()
+    reviewed = result.get("criteria", [])
+    if trial := _TRIAL_QUESTION.search(words):
+        criteria = _test_criteria(words, trial, result)
+        trials = {name: _TRIALS[name] for name in criteria if name in _TRIALS}
+        if not trials:
+            return {
+                "question": "I can suggest tests for kernel protection, cleaning access or feed control. Which would you like to test?",
+                "available_criteria": list(REVIEW_CRITERIA),
+            }
+        return {
+            "explanation": " ".join(trials.values()),
+            "evidence": {
+                "proposed_tests": trials,
+                "provisions": {
+                    name: design.get(REVIEW_CRITERIA[name].field) for name in trials
+                },
+            },
+        }
+    if _ACCESS_QUESTION.match(words):
+        return _explain_access(design, location=words.startswith("where "))
+    if _EFFECT_QUESTION.match(words):
+        accepted = [
+            name
+            for name, item in REVIEW_CRITERIA.items()
+            if item.field in design and item.accepts(design)
+        ]
+        focus = requested or reviewed or accepted
+        if len(focus) != 1 or focus[0] not in accepted:
+            return {"question": "Which change to the sheller do you mean?"}
+        name = focus[0]
+        item = REVIEW_CRITERIA[name]
+        explanation = _EFFECTS[name].format(crack=design["crack"].lower())
+        return {
+            "explanation": f"{design[item.field]} {explanation}",
+            "evidence": {
+                key: design[key] for key in (item.mechanism_field, item.field)
+            },
+        }
+    if not reviewed:
+        return {
+            "question": result.get("question")
+            or "Which criterion should the critic review first?"
+        }
+    if " think " in words and not requested:
+        return {"question": "Which review criterion should I explain?"}
+    criteria = requested or reviewed
+    records = {}
+    reasons = []
+    for name in criteria:
+        if name not in REVIEW_CRITERIA:
+            continue
+        rule = REVIEW_CRITERIA[name]
+        status = result.get("evidence_status", {}).get(rule.label)
+        if name not in reviewed or status is None:
+            reasons.append(
+                f"The last review covered {', '.join(reviewed)}. Ask for a review of {name} to check it."
+            )
+            continue
+        provision = design.get(rule.field)
+        records[name] = {"status": status, "provision": provision}
+        reasons.append(f"{rule.label} was {status}. The proposal says “{provision}”")
+        if status == "missing":
+            reasons.append(rule.request)
+        elif status == "unrecognized":
+            reasons.append(
+                "A person needs to judge whether this provision meets the requirement."
+            )
+    return {
+        "explanation": " ".join(reasons),
+        "evidence": {"reviewed_provisions": records},
+    }
 
 
 def _unknown_focus(prompt: str) -> list[str]:
@@ -670,15 +858,16 @@ def _review_directives(words: str) -> tuple[list[str], list[str], list[str]]:
     ranked = []
     excluded = []
     later = []
-    for name, cues in _FOCUS_WORDS.items():
-        position = _first_mention(words, cues)
-        if position < 0:
+    for name, pattern in _FOCUS_PATTERNS.items():
+        match = pattern.search(words)
+        if not match:
             continue
-        before = words[:position]
+        position = match.start()
+        before = words[:position].rstrip()
         if re.search(
-            r"\b(?:not|instead of|rather than|skip|ignore|omit|exclude|leave out|do not (?:review|check|assess))\s*(?:the)?$",
+            r"\b(?:not|instead of|rather than|skip|ignore|omit|exclude|leave out|defer|postpone|put off|do not (?:review|check|assess))\s*(?:the)?$",
             before,
-        ):
+        ) or re.match(r" (?:can wait|for later|until later)\b", words[match.end() :]):
             excluded.append(name)
         elif re.search(
             r"\b(?:do not prioriti[sz]e|deprioriti[sz]e)\s*(?:the)?$", before
@@ -767,6 +956,7 @@ def respond_sheller(
         **written,
     }
     words = _words(prompt)
+    excluded = []
     if limited:
         mentioned, unknown = _limited_criteria(limited[0])
         names = mentioned
@@ -792,7 +982,7 @@ def respond_sheller(
         if " one change " in words
         else context.get("changes_per_revision", max(1, len(names)))
     )
-    if unknown or (limited and not names):
+    if unknown or not names:
         scoped = _review_order(mentioned, None) if mentioned else []
         feedback = (
             review_provisions(
@@ -820,8 +1010,6 @@ def respond_sheller(
             },
             "changes_per_revision": budget,
         }
-    if not names:
-        raise ValueError("Choose at least one remaining sheller review criterion.")
     criteria = _review_order(names, None)
     if role == "critic":
         review = review_provisions(
@@ -849,7 +1037,7 @@ def respond_sheller(
     else:
         goals = context.get("revision_goals", [])
         # Preserve a supplied repair only when it applies to the current mechanisms.
-        if goals and concept != asdict(seed):
+        if goals and (concept != asdict(seed) or excluded):
             goals = review_provisions(
                 concept,
                 criteria,

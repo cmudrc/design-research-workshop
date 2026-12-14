@@ -154,6 +154,141 @@ class BrainstormTests(TestCase):
             "function-first",
         )
 
+    def test_numbered_edit_changes_only_the_requested_function(self):
+        from design_research_workshop import WorkshopPyBot
+
+        chat = WorkshopPyBot().session()
+        first = chat.reply(
+            "Give me three jar opener ideas, function by function."
+        ).content
+        source = first["concepts"][1]
+        variants = chat.reply(
+            "Take idea 2 and keep its lid grip, but try a different way to turn it."
+        ).content
+        self.assertEqual(variants["variant_of"], 2)
+        self.assertEqual(variants["varied"], {"Turn the lid": source["Turn the lid"]})
+        self.assertEqual(len(variants["concepts"]), 2)
+        for row in variants["concepts"]:
+            self.assertEqual(
+                [key for key in source if source[key] != row[key]], ["Turn the lid"]
+            )
+        self.assertIn("question", chat.reply("Give me one more idea.").content)
+        selected = chat.reply("Use the ratcheting arm.").content
+        self.assertEqual(
+            selected["concepts"], [{**source, "Turn the lid": "Ratcheting arm"}]
+        )
+
+    def test_keep_only_then_ask_for_new_ideas_with_an_exclusion(self):
+        from design_research_workshop import WorkshopPyBot
+
+        chat = WorkshopPyBot().session()
+        first = chat.reply(
+            "Give me three jar opener ideas, function by function."
+        ).content
+        kept = first["concepts"][1]["Grip the lid"]
+        variant = chat.reply(
+            "Keep the lid grip from idea 2. Give me one variant."
+        ).content
+        self.assertEqual(len(variant["concepts"]), 1)
+        self.assertIn(
+            "question", chat.reply("More ideas, but no diesel engine.").content
+        )
+        more = chat.reply("Give me two more ideas, but no ratcheting arm.").content
+        self.assertEqual(len(more["concepts"]), 2)
+        for row in more["concepts"]:
+            self.assertEqual(row["Grip the lid"], kept)
+            self.assertNotEqual(row["Turn the lid"], "Ratcheting arm")
+            self.assertNotIn(row, first["concepts"] + variant["concepts"])
+
+    def test_combine_across_numbered_concepts_of_a_participant_chart(self):
+        from design_research_workshop import WorkshopPyBot
+
+        chat = WorkshopPyBot().session()
+        initial = chat.reply(
+            "Brief: Book return\nReceive: rollers | conveyor\nStore: shelf | hamper\n"
+            "Give me two ideas by function."
+        ).content["concepts"]
+        self.assertIn("question", chat.reply("Vary the cost of idea 1.").content)
+        self.assertIn("question", chat.reply("Change Store in concept 3.").content)
+        mixed = chat.reply(
+            "Combine Receive from idea 1 with Store from idea 2."
+        ).content
+        self.assertEqual(mixed["combined_from"], {"Receive": 1, "Store": 2})
+        self.assertEqual(
+            mixed["concepts"],
+            [{"Receive": initial[0]["Receive"], "Store": initial[1]["Store"]}],
+        )
+        changed = chat.reply("Change only Store in concept 1.").content
+        self.assertEqual(changed["concepts"], [initial[0]])
+
+    def test_reject_an_ambiguous_function_and_keep_the_batch_available(self):
+        from design_research_workshop import WorkshopPyBot
+
+        chat = WorkshopPyBot().session()
+        original = chat.reply("Give me three jar opener ideas by function.").content
+        self.assertIn("question", chat.reply("Change the lid in idea 2.").content)
+        self.assertIn(
+            "question",
+            chat.reply("Combine grip from idea 2 with lid grip from idea 3.").content,
+        )
+        corrected = chat.reply(
+            "Change the grip in idea 2 without spring-loaded jaws."
+        ).content
+        self.assertEqual(
+            corrected["concepts"],
+            [{**original["concepts"][1], "Grip the lid": "Tapered rubber socket"}],
+        )
+
+    def test_ordinal_references_and_descriptive_function_edits(self):
+        from design_research_workshop import WorkshopPyBot
+        from design_research_workshop.concept_edits import idea_numbers
+
+        self.assertEqual(idea_numbers("The first one versus the third."), (1, 3))
+        self.assertEqual(
+            idea_numbers("The 2nd idea and the twenty-fourth one."), (2, 24)
+        )
+        self.assertEqual(idea_numbers("The first time I used it."), ())
+        chat = WorkshopPyBot().session()
+        ideas = chat.reply(
+            "Could you sketch out three ways to open a stuck jar lid?"
+        ).content
+        variants = chat.reply(
+            "I like the first one. Can you swap out just the part that grabs the lid?"
+        ).content
+        self.assertEqual(variants["variant_of"], 1)
+        self.assertEqual(len(variants["concepts"]), 2)
+        original = ideas["concepts"][0]
+        for row in variants["concepts"]:
+            self.assertEqual(
+                [k for k in row if row[k] != original[k]], ["Grip the lid"]
+            )
+
+    def test_exhausted_turn_choices_suggest_a_new_row_outside_the_chart(self):
+        from design_research_workshop import WorkshopPyBot
+
+        for lead in ("We can't use", "We can’t use", "We cannot use", "Avoid"):
+            with self.subTest(lead=lead):
+                chat = WorkshopPyBot().session()
+                original = chat.reply(
+                    "Can you give me three jar opener designs?"
+                ).content
+                reply = chat.reply(
+                    f"{lead} a T-handle, a ratcheting arm or an offset lever. "
+                    "What else could we use to turn the lid?"
+                ).content
+                self.assertNotIn("concepts", reply)
+                self.assertIn("outside the chart", reply["question"])
+                self.assertIn("pull-cord spool", reply["question"])
+                self.assertEqual(
+                    chat.reply("Why idea 2?").content["evidence"]["mechanisms"],
+                    original["concepts"][1],
+                )
+                new = chat.reply("Turn the lid: pull-cord spool | twist wheel").content
+                self.assertEqual(
+                    {row["Turn the lid"] for row in new["concepts"]},
+                    {"pull-cord spool", "twist wheel"},
+                )
+
     def test_catalog_ideation_brief_with_instructor_options(self):
         from design_research.problems import get_problem
         from design_research_workshop import WorkshopPyBot, brainstorm_rule

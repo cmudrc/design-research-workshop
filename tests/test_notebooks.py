@@ -17,6 +17,7 @@ class NotebookTests(TestCase):
             "laptop_propose_critic.ipynb": ("Critic: Approved",),
             "one_handed_jar_brainstorm.ipynb": (
                 "Mechanism coverage",
+                "Complete the untested steps before comparing one-handed use.",
                 "4 of 4 concepts match the allowed options",
             ),
             "peanut_sheller_propose_critic.ipynb": (
@@ -24,12 +25,16 @@ class NotebookTests(TestCase):
                 "Critic: Approved",
                 "Next change, still unapplied",
                 "Criteria reviewed: cleaning access",
+                "Suggested prototype test:",
+                "weigh residue",
             ),
             "planar_truss_react.ipynb": (
                 "Reported design:",
                 "The runs installed the same members.",
                 "no feasible completion",
                 "Lightest layout meeting the safety floor: 70.89 kg",
+                "try a minimum safety factor of 2.011",
+                "Undo restored the 60 kg cap.",
             ),
         }
         self.assertEqual(

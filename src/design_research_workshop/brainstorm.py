@@ -6,13 +6,15 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from itertools import product
 from math import prod
 from random import Random
 from types import MappingProxyType
 
 from design_research.agents import LLMMessage, LLMRequest, OpenAICompatibleHTTPLLMClient
+
+from .concept_edits import REFERENCE, ConceptEdit
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +130,7 @@ _NUMBER = r"-?\d+|" + "|".join(
 _COUNT = re.compile(
     rf"(?:\b(?:concept|idea)\s+count\s*[:=]\s*(?P<label>{_NUMBER})(?![\w-]|\.\d)"
     rf"|(?<![\w.-])(?P<noun>{_NUMBER})\s+(?:(?:distinct|different|complete|new|more|additional|further|other)\s+)*"
-    rf"(?:ideas?|concepts?|designs?|solutions?|options?|ways?|alternatives?)\b"
+    rf"(?:ideas?|concepts?|designs?|solutions?|options?|ways?|alternatives?|variants?|variations?)\b"
     rf"|(?<![\w.-])(?P<extra>{_NUMBER})\s+more\b"
     rf"|\b(?P<single>another)\s+one\b"
     rf"|\b(?:give me|show me|(?:can|could) I (?:see|have|get)|list|brainstorm|suggest|generate|make it|try|"
@@ -148,7 +150,7 @@ _STRATEGY = re.compile(
     re.IGNORECASE,
 )
 _CHOICE_VERB = re.compile(
-    r"\b(?:(?P<exclude>(?:(?:do not|don['’]t|must not|should not|never) (?:use|include|keep)|avoid|exclude|omit|skip|leave out|without))"
+    r"\b(?:(?P<exclude>(?:(?:do not|don['’]t|cannot|can['’]t|must not|should not|never) (?:use|include|keep)|avoid|exclude|omit|skip|leave out|without|no(?! more\b)))"
     r"|(?P<fix>keep|use|using|require|include|switch to|stick with))\s+"
     r"(?:only\s+)?(?:(?:the|a|an)\s+)?",
     re.IGNORECASE,
@@ -171,7 +173,7 @@ def is_follow_up(prompt: str) -> bool:
     """Recognize a count, seed, framing, or mechanism control for a previous brief."""
     return any(
         pattern.search(prompt)
-        for pattern in (_COUNT, _SEED, _STRATEGY, _CHOICE_VERB, _MORE)
+        for pattern in (_COUNT, _SEED, _STRATEGY, _CHOICE_VERB, _MORE, REFERENCE)
     )
 
 
@@ -198,17 +200,25 @@ def _fixed_chart(brief: DesignBrief, prompt: str) -> Mapping[str, Sequence[str]]
         re.escape(option) for option in sorted(named, key=len, reverse=True)
     )
     mechanism = re.compile(rf"(?:{alternatives})(?!\w)")
-    conjunction = re.compile(r"\s*(?:,\s*(?:and\s+)?|\band\s+)(?:(?:the|a|an)\s+)?")
+    conjunction = re.compile(
+        r"\s*(?:,\s*(?:(?:and|or)\s+)?|\b(?:and|or)\s+)(?:(?:the|a|an)\s+)?"
+    )
     for line in prompt.splitlines():
+        numbered = REFERENCE.search(line)
         line_fixed = {}
         for action in _CHOICE_VERB.finditer(line):
+            if numbered and action["fix"] and action["fix"].casefold() == "keep":
+                # A numbered edit can preserve a function without naming its option.
+                continue
             tail = line[action.end() :].casefold().replace("-", " ")
             match = mechanism.match(tail)
             if not match:
                 # A standalone command to keep an unknown mechanism needs clarification.
                 # The same words can also appear in a general problem statement.
                 clause_start = re.search(
-                    r"(?:^|[.!?;])\s*(?:please\s*)?$", line[: action.start()], re.I
+                    r"(?:^|[.!?;,]|\bbut)\s*(?:please\s*)?$",
+                    line[: action.start()],
+                    re.I,
                 )
                 explicit = action["exclude"] or action["fix"].casefold() in {
                     "keep",
@@ -219,7 +229,10 @@ def _fixed_chart(brief: DesignBrief, prompt: str) -> Mapping[str, Sequence[str]]
                     "stick with",
                 }
                 if (
-                    clause_start
+                    (
+                        clause_start
+                        or (action["exclude"] or "").casefold() in ("no", "without")
+                    )
                     and explicit
                     and not _STRATEGY.match(tail)
                     and not _COUNT.match(tail)
@@ -260,7 +273,14 @@ def _fixed_chart(brief: DesignBrief, prompt: str) -> Mapping[str, Sequence[str]]
             else [item for item in options if item not in excluded[name]]
         )
         if not available:
-            raise ValueError(f"Allow at least one mechanism for {name}.")
+            message = f"Allow at least one mechanism for {name}. All {len(options)} options were excluded."
+            if brief is JAR_OPENER and name == "Turn the lid":
+                message += (
+                    " One idea outside the chart is a pull-cord spool. Pulling the cord unwinds it "
+                    "and rotates the lid grip. To explore new options, try this row in a new chart.\n"
+                    "Turn the lid: pull-cord spool | twist wheel"
+                )
+            raise ValueError(message)
         chart[name] = available
     return chart
 
@@ -272,6 +292,7 @@ def generate_concepts(
     count: int | None = None,
     seed: int | None = None,
     previous: Sequence[Mapping[str, str]] = (),
+    edit: ConceptEdit | None = None,
 ) -> dict:
     """Select unique combinations and report how each changes mechanism coverage.
 
@@ -284,6 +305,8 @@ def generate_concepts(
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("Give the bot a brainstorming prompt.")
     chart = _fixed_chart(brief, prompt)
+    if edit:
+        chart = edit.restrict(chart)
     available = prod(map(len, chart.values()))
     if available > MAX_COMBINATIONS:
         raise ValueError(
@@ -304,8 +327,8 @@ def generate_concepts(
         )
     if count is None:
         # An unnumbered “more ideas” turn requests another batch of the remaining choices.
-        count_prompt = prompt
-        if previous:
+        count_prompt = prompt.splitlines()[-1] if edit else prompt
+        if previous and not edit:
             lines = prompt.splitlines()
             for i in reversed(range(len(lines))):
                 if wants_more(lines[i]):
@@ -392,6 +415,10 @@ def generate_concepts(
         "concepts": concepts,
         "trace": trace,
     }
+    if edit:
+        result.update(
+            {name: value for name, value in asdict(edit).items() if value is not None}
+        )
     if shown:
         result["previously_shown"] = len(shown)
     if brief.problem_id is not None:

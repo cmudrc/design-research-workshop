@@ -191,3 +191,150 @@ class ConversationTests(TestCase):
         message = json.loads(result.stdout)
         self.assertEqual(message["rule"], "jar-opener")
         self.assertEqual(len(message["content"]["concepts"]), 2)
+
+    def test_ordinal_comparison_and_jar_holder_use_actual_rows(self):
+        chat = WorkshopPyBot().session()
+        batch = chat.reply(
+            "We need three ideas for opening a jar with one hand."
+        ).content
+        first, second, third = batch["concepts"]
+        holder = chat.reply(
+            "In the second one, what keeps the glass from spinning when I twist the top?"
+        ).content
+        self.assertEqual(holder["evidence"]["Hold the jar"], second["Hold the jar"])
+        self.assertIn("friction", holder["explanation"].lower())
+        comparison = chat.reply(
+            "How does the first one stack up against the third for that?"
+        ).content
+        self.assertEqual(
+            comparison["evidence"]["shared_mechanisms"],
+            {k: v for k, v in first.items() if third[k] == v},
+        )
+        trial = chat.reply(
+            "How could we test those two in class if we can only use one hand?"
+        ).content
+        self.assertEqual(
+            trial["evidence"]["observations_to_collect"],
+            ["placement", "opening", "removal"],
+        )
+        self.assertIn("question", chat.reply("In idea 6 what holds the jar?").content)
+        self.assertEqual(
+            chat.reply("Why idea 2?").content["evidence"]["mechanisms"], second
+        )
+
+    def test_undo_skips_questions_and_rejected_edits_over_http(self):
+        messages = []
+        with workshop_client() as client:
+
+            def ask(prompt):
+                messages.append(LLMMessage(role="user", content=prompt))
+                response = client.generate(LLMRequest(messages=messages)).text
+                messages.append(LLMMessage(role="assistant", content=response))
+                return json.loads(response)
+
+            first = ask(
+                "Find the lightest truss under 75 kg with a safety factor of at least 2.2."
+            )
+            second = ask("Raise the cap to 80 kg.")
+            self.assertEqual(second["max_mass_kg"], 80)
+            self.assertEqual(
+                ask("Could the truss use fewer joints?")["status"],
+                "clarification needed",
+            )
+            self.assertIn("question", ask("When does class end?"))
+            self.assertEqual(
+                ask("What was the mass?")["evidence"]["mass_kg"], second["mass_kg"]
+            )
+            self.assertEqual(ask("Undo that."), first)
+            self.assertIn("question", ask("Undo."))
+            updated = ask("Now cap it at 60 kg.")
+            self.assertEqual(updated["min_fos"], 2.2)
+            self.assertEqual(updated["status"], "no feasible completion")
+            self.assertEqual(ask("Undo the last change."), first)
+
+    def test_return_to_a_named_task_keeps_undo_local_and_resets_on_request(self):
+        chat = WorkshopPyBot().session()
+        batch = chat.reply("Give me three ideas for a jar opener.").content
+        chat.reply("Propose a peanut sheller with rollers and a sieve.")
+        review = chat.reply("Review it only for cleaning access.").content
+        revised = chat.reply("Revise it.").content
+        chat.reply("Find the lightest truss under 75 kg.")
+        reviewed = chat.reply(
+            "Now review the peanut sheller only for cleaning access."
+        ).content
+        self.assertTrue(reviewed["approved"])
+        self.assertEqual(reviewed["concept"], revised)
+        self.assertEqual(chat.reply("Undo.").content, revised)
+        self.assertEqual(chat.reply("Undo.").content, review)
+        self.assertEqual(chat.reply("Revise it.").content, revised)
+        extra = chat.reply("Give me two more jar opener ideas.").content
+        self.assertEqual(len(extra["concepts"]), 2)
+        self.assertFalse(any(row in batch["concepts"] for row in extra["concepts"]))
+        self.assertEqual(chat.reply("Undo.").content, batch)
+        chat.reset()
+        self.assertIsNone(chat.reply("Undo that.").rule)
+        self.assertEqual(
+            chat.reply("Give me three ideas for a jar opener.").content, batch
+        )
+
+    def test_undo_does_not_reinvoke_the_responder(self):
+        calls = []
+
+        def record(turn):
+            calls.append(turn.prompt)
+            return {"reading": len(calls)}
+
+        chat = WorkshopPyBot(
+            [
+                Rule(
+                    "gage",
+                    "Take a reading.",
+                    ("gage",),
+                    record,
+                    follow_up=lambda text: text == "Again.",
+                )
+            ]
+        ).session()
+        one = chat.reply("Read the gage.").content
+        chat.reply("Again.")
+        chat.reply("Why?")
+        self.assertEqual(chat.reply("Undo.").content, one)
+        self.assertEqual(chat.reply("Why?").content["evidence"], one)
+        self.assertEqual(calls, ["Read the gage.", "Again."])
+
+    def test_participant_summaries_name_the_actual_change(self):
+        chat = WorkshopPyBot().session()
+        start = chat.reply("Give me three jar opener concepts.").content
+        chat.reply("Vary the grip on the first one.")
+        summary = chat.reply("What changed?").content["explanation"]
+        self.assertIn("idea 1", summary)
+        self.assertIn(start["concepts"][0]["Hold the jar"], summary)
+        chat.reply("Propose a peanut sheller with a sieve.")
+        chat.reply("Review only cleaning access.")
+        reason = chat.reply("What did you think about the cleanup?").content
+        self.assertIn("Cleaning access was missing", reason["explanation"])
+        revised = chat.reply("Revise it.").content
+        self.assertIn(
+            revised["cleaning_access"],
+            chat.reply("What changed?").content["explanation"],
+        )
+        chat.reply("Find the lightest truss with at most 75 kg.")
+        chat.reply("Raise the cap to 80 kg.")
+        self.assertIn("same layout", chat.reply("What changed?").content["explanation"])
+
+    def test_terminal_shows_the_cap_edit_and_the_trial_once(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "design_research_workshop.chat"],
+            input=(
+                "Can a truss weigh at most 60 kg and have a safety factor of at least 2.2?\n"
+                "Which constraint should I relax?\nRaise the cap to 75 kg.\nWhat changed?\nUndo.\n"
+                "Propose a peanut sheller with a sieve.\nCheck only cleaning access.\nWhat would you test next?\n"
+            ),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertIn("Mass cap (kg) — 60.0 → 75.0", result.stdout)
+        self.assertIn("restored previous step", result.stdout)
+        self.assertEqual(result.stdout.count("weigh residue"), 1)
+        self.assertNotIn("best_fos_within_mass_limit", result.stdout)

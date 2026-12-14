@@ -11,6 +11,7 @@ from design_research_workshop.peanut import (
     FIXED_CLEANING,
     FIXED_FEED,
     FIXED_PROTECTION,
+    METERING,
     PROTECTIONS,
     respond_sheller,
     sheller_pattern,
@@ -24,6 +25,96 @@ from design_research_workshop.rubric import (
 
 
 class ShellerRuleTests(TestCase):
+    def test_debris_questions_use_the_current_separator_without_revising_it(self):
+        for part, trap in (
+            ("a tilted screen", "frame"),
+            ("a sieve", "rim"),
+            ("an air separator", "chute"),
+        ):
+            with self.subTest(part=part):
+                chat = WorkshopPyBot().session()
+                seed = chat.reply(f"Propose a peanut sheller with {part}.").content
+                chat.reply("Review only cleaning access.")
+                where = chat.reply("Where might the shell fragments collect?").content
+                self.assertIn(trap, where["explanation"])
+                change = chat.reply("How could I reach that area to brush it?").content
+                self.assertIn(trap, change["explanation"])
+                self.assertIn(CLEANING[seed["separate"]], change["explanation"])
+                self.assertEqual(change["evidence"]["cleaning_access"], FIXED_CLEANING)
+                self.assertEqual(
+                    chat.reply("Revise it.").content,
+                    {**seed, "cleaning_access": CLEANING[seed["separate"]]},
+                )
+
+    def test_trial_questions_distinguish_an_implicit_target_from_unsupported_metrics(
+        self,
+    ):
+        chat = WorkshopPyBot().session()
+        chat.reply("Review my peanut sheller for cleaning only.")
+        for prompt in (
+            "How do we test operating noise?",
+            "For bearing life, what should we measure?",
+            "How could we measure cleaning costs?",
+            "How should I verify feed control and bearing life?",
+        ):
+            with self.subTest(prompt=prompt):
+                response = chat.reply(prompt).content
+                self.assertIn("question", response)
+                self.assertNotIn("evidence", response)
+        implicit = chat.reply("How could we verify it?").content
+        self.assertEqual(
+            list(implicit["evidence"]["proposed_tests"]), ["cleaning access"]
+        )
+        for prompt in (
+            "How can we measure kernel breakage?",
+            "With two roller gaps, what should I count?",
+        ):
+            with self.subTest(prompt=prompt):
+                tests = chat.reply(prompt).content["evidence"]["proposed_tests"]
+                self.assertEqual(list(tests), ["kernel protection"])
+                self.assertIn("equal batches", tests["kernel protection"])
+                self.assertIn("fraction broken", tests["kernel protection"])
+
+    def test_overload_suggestion_and_rationale_use_the_selected_feeder(self):
+        for feeder in METERING:
+            with self.subTest(feeder=feeder):
+                chat = WorkshopPyBot().session()
+                proposal = chat.reply(
+                    f"Our peanut sheller uses a {feeder}. The rollers bog down. What can we change?"
+                ).content
+                self.assertEqual(proposal["feed_control"], METERING[feeder])
+                reason = chat.reply("How would this help?").content
+                self.assertEqual(reason["evidence"]["feed"], feeder)
+                self.assertIn(
+                    "pods reach the hand-cranked rollers", reason["explanation"]
+                )
+        chat = WorkshopPyBot().session()
+        chat.reply("Propose a peanut sheller with rollers.")
+        self.assertIn("question", chat.reply("Why would that help?").content)
+
+    def test_deferred_checks_do_not_leak_into_revisions(self):
+        for prompt in (
+            "Save cleanup for later. Revise it to keep peanuts whole.",
+            "Cleaning access can wait. Improve kernel protection.",
+            "Defer cleaning and apply the other changes.",
+        ):
+            with self.subTest(prompt=prompt):
+                chat = WorkshopPyBot().session()
+                review = chat.reply(
+                    "Critique a peanut sheller with a lever press. Prioritize cleaning."
+                ).content
+                seed = review["concept"]
+                self.assertEqual(
+                    chat.reply(prompt).content,
+                    {**seed, "kernel_protection": PROTECTIONS[seed["crack"]]},
+                )
+        chat = WorkshopPyBot().session()
+        review = chat.reply("Check my peanut sheller for cleaning only.").content
+        paused = chat.reply("Revise it but leave cleaning for later.").content
+        self.assertEqual(paused["concept"], review["concept"])
+        self.assertEqual(paused["revision_goals"], [])
+        self.assertIn("question", paused)
+
     def test_budget_makes_priority_change_the_second_draft(self):
         with workshop_client() as client:
             for priority, changed_field, unchanged_field in [
