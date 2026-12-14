@@ -7,6 +7,7 @@ import json
 import sys
 
 from .bot import Content, WorkshopPyBot
+from .evidence import truss_evidence
 
 
 def _display(content: Content) -> str:
@@ -19,13 +20,73 @@ def _display(content: Content) -> str:
             f"  {key} — {value}" for key, value in content.get("tasks", {}).items()
         )
         return "\n".join(lines)
+    if content.get("status") == "clarification needed":
+        return content["message"]
+    if content.get("status") == "no feasible completion":
+        return (
+            truss_evidence(content)["explanation"]
+            + " Ask “Which constraint should I relax?” to compare the options."
+        )
     if "explanation" in content:
-        details = content.get("changes") or content.get("evidence")
+        # Keep long before/after batches and solver records available through
+        # --json. In conversation, show the comparison and the relevant fields.
+        if changes := content.get("changes"):
+            labels = {
+                "max_mass_kg": "Mass cap (kg)",
+                "min_fos": "Safety floor",
+                "strict_mass_cap": "Strict mass cap",
+                "strict_fos_floor": "Strict safety floor",
+            }
+            lines = [content["explanation"]]
+            for key, change in changes.items():
+                before, after = change["before"], change["after"]
+                if isinstance(before, (list, dict)) or isinstance(after, (list, dict)):
+                    continue
+                if key in {
+                    "mass_kg",
+                    "factor_of_safety",
+                    "max_deflection_mm",
+                    "status",
+                    "best_fos_within_mass_limit",
+                    "least_mass_kg_meeting_fos_floor",
+                }:
+                    continue
+                if (
+                    key
+                    in {
+                        "cleaning_access",
+                        "feed_control",
+                        "kernel_protection",
+                        "feed",
+                        "crack",
+                        "separate",
+                    }
+                    and len(changes) == 1
+                ):
+                    continue
+                label = labels.get(key, key.replace("_", " ").capitalize())
+                lines.append(
+                    f"{label} — {before if before is not None else 'unset'} → {after if after is not None else 'unset'}"
+                )
+            return "\n".join(lines)
+        details = content.get("evidence")
+        if isinstance(details, dict):
+            if "evaluated" in details:
+                return f"{content['explanation']}\nLayouts evaluated — {details['evaluated']}"
+            if "proposed_tests" in details:
+                provisions = [
+                    f"{name.capitalize()} — {text}"
+                    for name, text in details["provisions"].items()
+                ]
+                return "\n".join([*provisions, content["explanation"]])
         return content["explanation"] + (
             "\n" + json.dumps(details, ensure_ascii=False, indent=2) if details else ""
         )
     if "strategy" in content and "concepts" in content:
         lines = [f"{content['brief']} · {content['strategy']} · seed {content['seed']}"]
+        if content.get("kept"):
+            kept = ", ".join(content["kept"].values())
+            lines.append(f"Kept from the earlier batch — {kept}")
         for name, row in content.get("chart", {}).items():
             lines.append(f"{name} ({row['source']}) — {', '.join(row['options'])}")
         for i, concept in enumerate(content["concepts"], 1):
@@ -81,7 +142,7 @@ def main() -> None:
     terminal = args.prompt is None and sys.stdin.isatty()
     if terminal and not args.json:
         print(
-            "Workshop PyBot. Enter a design task. Ask ‘Why?’ or ‘What changed?’ after a result. Use /reset or /quit."
+            "Workshop PyBot. Enter a design task. Ask ‘Why?’ or ‘What changed?’ after a result. Say “Undo” to restore the previous step. Use /reset or /quit."
         )
     while True:
         try:

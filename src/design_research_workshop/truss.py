@@ -43,7 +43,7 @@ _PREFIX = (
 )
 _FOS = r"(?:factor of safety|safety factor|safety margin|fos)"
 _GOAL_WORDS = {
-    MASS: rf"\b(?:lightest|lightweight|lighter|as light as possible|weighs? as little as possible|{_LOW}{_PREFIX}(?:mass|weight|(?:amount of )?material))\b",
+    MASS: rf"\b(?:lightest|lightweight|lighter|as light as possible|weighs? (?:as little as possible|the least|least)|{_LOW}{_PREFIX}(?:mass|weight|(?:amount of )?material))\b",
     SAFETY: rf"\b(?:safest|safer|{_HIGH}{_PREFIX}{_FOS})\b",
     DEFLECTION: rf"\b(?:stiffest|stiffer|{_HIGH}{_PREFIX}stiffness|{_LOW}{_PREFIX}(?:deflection|displacement))\b",
 }
@@ -109,6 +109,18 @@ _CLEAR_FOS = re.compile(
 )
 
 
+_BOUND_EDIT = re.compile(
+    rf"(?:(?:what if|suppose|what happens if|can|could) (?:i |we |you )?|(?:now |please )?)"
+    rf"(?P<direction>raise|increase|lift|lower|decrease|reduce|change|set|move) "
+    rf"(?:the |our |my )?(?P<bound>it|(?:mass |weight )?(?:limit|cap|budget)|"
+    rf"(?:minimum )?{_FOS}(?: floor)?|safety floor) to {_NUMBER}(?: *(?P<unit>{_KG}))?"
+)
+_LIMIT_EDIT = re.compile(
+    rf"(?:what if|suppose) (?:the |our |my )?(?P<bound>(?:mass |weight )?(?:limit|cap|budget)|"
+    rf"(?:minimum )?{_FOS}(?: floor)?|safety floor) (?:is|were|was) {_NUMBER}(?: *(?P<unit>{_KG}))?"
+)
+
+
 @dataclass(frozen=True)
 class TrussBrief:
     objective: str
@@ -139,6 +151,40 @@ class TrussBrief:
         ):
             raise ValueError("Set the mass limit to a positive, finite value in kg.")
 
+    def _edit_bound(self, request: re.Match) -> TrussBrief:
+        """Change one recorded bound, keeping its original comparison operator."""
+        value = float(request["value"])
+        bound = request["bound"]
+        safety = bool(re.search(rf"{_FOS}|safety floor", bound))
+        if safety and request["unit"]:
+            raise ValueError("Give the factor of safety as a ratio without units.")
+        if not safety and not request["unit"]:
+            raise ValueError(
+                "Specify a mass cap in kg or name the safety floor to change."
+            )
+        current = self.min_fos if safety else self.max_mass_kg
+        direction = request.groupdict().get("direction")
+        if current is None:
+            if direction in {
+                "raise",
+                "increase",
+                "lift",
+                "lower",
+                "decrease",
+                "reduce",
+            }:
+                raise ValueError("There is no mass limit yet. Set a mass cap in kg.")
+            return replace(self, max_mass_kg=value)
+        if (direction in {"raise", "increase", "lift"} and value < current) or (
+            direction in {"lower", "decrease", "reduce"} and value > current
+        ):
+            raise ValueError(
+                f"The current bound is {current:g}. Do you want to change it to {value:g}?"
+            )
+        return (
+            replace(self, min_fos=value) if safety else replace(self, max_mass_kg=value)
+        )
+
     @classmethod
     def from_text(cls, text: str, *, previous: TrussBrief | None = None) -> TrussBrief:
         """Read an objective or revise the bounds of a prior truss brief."""
@@ -149,6 +195,17 @@ class TrussBrief:
         text = re.sub(r"<=|≤|\bless than or equal to\b", " at most ", text)
         text = text.replace(">", " greater than ").replace("<", " less than ")
         text = re.sub(r"\s+", " ", text)
+        # "2.2 or higher" is an inclusive lower bound, not a choice of two briefs.
+        text = re.sub(
+            rf"\b{_NUMBER} or (?:higher|more|greater|above)\b",
+            r"at least \g<value>",
+            text,
+        )
+        if previous:
+            request = text.strip(" .?!")
+            edit = _BOUND_EDIT.fullmatch(request) or _LIMIT_EDIT.fullmatch(request)
+            if edit:
+                return previous._edit_bound(edit)
         mass = _MASS_CAP.search(text) or _MASS_SUFFIX.search(text)
         safety = _SAFETY_FLOOR.search(text) or _SAFETY_SUFFIX.search(text)
         if safety and re.match(
@@ -158,6 +215,10 @@ class TrussBrief:
             raise ValueError("Give the factor of safety as a ratio without units.")
         clear_mass = _CLEAR_MASS.search(text)
         clear_fos = _CLEAR_FOS.search(text)
+        if (mass and clear_mass) or (safety and clear_fos):
+            raise ValueError(
+                "Choose whether to remove the bound or set a new value for it."
+            )
         # Ignore bounds while identifying the objective. Any leftover number
         # signals a constraint or unit outside the supported vocabulary.
         objective_text = text
@@ -417,9 +478,27 @@ def truss_reply(prompt: str, *, previous: Mapping | None = None) -> dict:
         }
     design = TrussDesign(center_joint=True)
     analysis = design.compare({})
-    choice = brief.select(analysis["feasible_layouts"], set())
+    layouts = analysis["feasible_layouts"]
+    choice = brief.select(layouts, set())
+
+    # Retain two comparison points from the same solver pass. They differ when
+    # the requested safety floor rules out the lightest structural design.
+    def reference_metrics(goal: TrussBrief) -> dict | None:
+        reference = goal.select(layouts, set())
+        if reference is None:
+            return None
+        return {
+            k: reference[k]
+            for k in ("mass_kg", "factor_of_safety", "max_deflection_mm")
+        }
+
+    safety_only = replace(
+        brief, objective=MASS, max_mass_kg=None, strict_mass_cap=False
+    )
     return {
         **asdict(brief),
+        "lightest_overall": reference_metrics(TrussBrief(MASS)),
+        "lightest_meeting_safety_floor": reference_metrics(safety_only),
         "joint_count": len(design.state.joints),
         "span_m": design.state.span,
         "applied_vertical_load_n": design.state.load_vector[1],

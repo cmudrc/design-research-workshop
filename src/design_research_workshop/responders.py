@@ -8,6 +8,7 @@ import re
 from . import brainstorm, peanut, truss
 from .bot import Content, Rule, Turn
 from .brainstorm import DesignBrief, generate_concepts
+from .concept_edits import REFERENCE, ConceptEdit, read_edit
 from .critique import (
     CRITIC,
     FEEDBACK_HEADER,
@@ -16,7 +17,14 @@ from .critique import (
     critique,
     propose,
 )
-from .evidence import brainstorm_evidence, sheller_evidence, truss_evidence
+from .evidence import (
+    answer_jar_question,
+    brainstorm_evidence,
+    jar_question,
+    sheller_evidence,
+    truss_evidence,
+)
+from .truss_questions import answer_truss_question, truss_question
 from .functions_catalog import OWN_CHART_REQUEST, match_functions
 from .laptop import CHOOSE, LAPTOP_TASK, LaptopPolicy
 
@@ -58,6 +66,8 @@ def _sheller_role(prompt: str):
 
 
 def _brainstorm_edit(prompt: str) -> bool:
+    if REFERENCE.search(prompt) and not re.search(r"^brief:", prompt, re.I | re.M):
+        return True
     # A newly named design brief starts its own conversation scope.
     if _new_design.search(prompt) or (_ideation(prompt) and match_functions(prompt)):
         return False
@@ -89,19 +99,37 @@ def _chart_edit(prompt: str) -> bool:
 
 def _brainstorm_result(brief: DesignBrief, turn: Turn, prompt: str) -> Content:
     previous = []
-    if brainstorm.wants_more(turn.prompt):
-        for message in turn.history:
-            if message["role"] != "assistant":
-                continue
-            try:
-                result = json.loads(message["content"])
-            except ValueError:
-                continue
-            if isinstance(result, dict) and result.get("brief") == brief.title:
-                rows = result.get("concepts")
-                if isinstance(rows, list):
+    latest = {}
+    additional = brainstorm.wants_more(turn.prompt)
+    numbered = REFERENCE.search(turn.prompt)
+    for message in turn.history:
+        if message["role"] != "assistant":
+            continue
+        try:
+            result = json.loads(message["content"])
+        except ValueError:
+            continue
+        if isinstance(result, dict) and result.get("brief") == brief.title:
+            rows = result.get("concepts")
+            if isinstance(rows, list):
+                latest = result
+                if additional:
                     previous.extend(row for row in rows if isinstance(row, dict))
-    return generate_concepts(brief, prompt, previous=previous)
+    edit = None
+    try:
+        if numbered:
+            edit = read_edit(
+                turn.prompt, latest.get("concepts", []), tuple(brief.functions)
+            )
+            if not additional and edit.variant_of is not None:
+                previous = [latest["concepts"][edit.variant_of - 1]]
+        elif not _chart_line.search(turn.prompt):
+            edit = ConceptEdit.recorded(latest)
+        return generate_concepts(brief, prompt, previous=previous, edit=edit)
+    except ValueError as error:
+        if not turn.history and not numbered:
+            raise
+        return {"status": "clarification needed", "question": str(error)}
 
 
 def brainstorm_rule(brief: DesignBrief, *, name: str, topics: tuple[str, ...]) -> Rule:
@@ -183,6 +211,8 @@ def _open_brainstorm(turn: Turn) -> Content:
     result = _brainstorm_result(
         brief, turn, "\n".join(controls).strip() or "Generate concepts."
     )
+    if "question" in result:
+        return result
     result["chart"] = {
         name: {"options": options, **sources[name]} for name, options in chart.items()
     }
@@ -274,6 +304,8 @@ def workshop_rules() -> tuple[Rule, ...]:
             systems=(brainstorm.BRAINSTORM_SYSTEM,),
             follow_up=_brainstorm_edit,
             explain=brainstorm_evidence,
+            is_question=jar_question,
+            answer_question=answer_jar_question,
         ),
         Rule(
             "peanut-sheller",
@@ -289,6 +321,8 @@ def workshop_rules() -> tuple[Rule, ...]:
             ),
             _peanut,
             explain=sheller_evidence,
+            is_question=peanut.review_question,
+            answer_question=peanut.answer_review_question,
             systems=(
                 peanut.PEANUT_PROPOSER,
                 peanut.PEANUT_CRITIC,
@@ -305,10 +339,12 @@ def workshop_rules() -> tuple[Rule, ...]:
             ("truss", "trusses"),
             _truss,
             explain=truss_evidence,
+            is_question=truss_question,
+            answer_question=answer_truss_question,
             systems=(truss.TRUSS_SYSTEM,),
             protocol=_truss_protocol,
             follow_up=_matches(
-                r"\b(lightest|lighter|weight|safest|safer|stiffest|stiffer|stiffness|deflection|displacement|mass|safety margin|factor of safety|safety factor|fos|cap it|limit it|\d+(?:\.\d+)?\s*(?:kg|kilos?|kilograms?))\b"
+                r"\b(lightest|lighter|weight|safest|safer|stiffest|stiffer|stiffness|deflection|displacement|mass|safety margin|safety floor|factor of safety|safety factor|fos|cap it|limit it|\d+(?:\.\d+)?\s*(?:kg|kilos?|kilograms?))\b"
             ),
         ),
         Rule(

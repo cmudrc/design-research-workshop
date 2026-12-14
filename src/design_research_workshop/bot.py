@@ -28,27 +28,17 @@ _EXPLAIN = re.compile(
 )
 
 
-def _is_explanation(prompt: str) -> bool:
-    return bool(_EXPLAIN.fullmatch(_words(prompt)) or concept_numbers(prompt))
+_UNDO = re.compile(
+    r"(?:please )?(?:undo(?: (?:that|it|(?:the |my )?(?:last )?(?:change|edit|revision|step)))?"
+    r"|go back (?:one step|to the previous (?:design|version|batch)))"
+)
 
 
-def _design_history(messages: Sequence[Message]) -> tuple[Message, ...]:
-    """Omit evidence questions and their answers from subsequent design operations."""
-    result = []
-    explaining = False
-    for message in messages:
-        if message["role"] == "user":
-            explaining = _is_explanation(message["content"])
-        if not explaining and message["role"] in ("user", "assistant"):
-            result.append(message)
-    return tuple(result)
-
-
-def _last_result(messages: Sequence[Message]) -> Content | None:
-    if not messages or messages[-1]["role"] != "assistant":
+def _recorded_result(message: Message | None) -> Content | None:
+    if message is None:
         return None
     try:
-        value = json.loads(messages[-1]["content"])
+        value = json.loads(message["content"])
     except ValueError:
         return None
     return value if isinstance(value, dict) else None
@@ -74,7 +64,8 @@ class Rule:
     """A task responder and the evidence that lets the bot select it.
 
     A protocol matcher recognizes a structured request. A follow-up matcher
-    identifies edits the rule knows how to apply to the previous task.
+    identifies edits the rule knows how to apply to the previous task. Optional
+    question handlers inspect the last result without running the responder.
     """
 
     name: str
@@ -86,8 +77,14 @@ class Rule:
     follow_up: Callable[[str], bool] | None = None
     intent: Callable[[str], bool] | None = None
     explain: Callable[[Content], Content] | None = None
+    is_question: Callable[[str], bool] | None = None
+    answer_question: Callable[[str, Content], Content] | None = None
 
     def __post_init__(self) -> None:
+        if (self.is_question is None) != (self.answer_question is None):
+            raise ValueError(
+                "A task question needs both a matcher and an answer function."
+            )
         if not re.fullmatch(r"[a-z][a-z0-9_-]*", self.name):
             raise ValueError("Use a lowercase identifier for a rule name.")
         if not self.description.strip() or not callable(self.respond):
@@ -108,6 +105,115 @@ class Reply:
     @property
     def matched(self) -> bool:
         return self.rule is not None
+
+
+@dataclass(frozen=True)
+class _Exchange:
+    """A design turn and the result actually returned by its responder."""
+
+    prompt: str
+    answer: Message | None
+    result: Content | None
+
+    def messages(self) -> tuple[Message, ...]:
+        user = {"role": "user", "content": self.prompt}
+        return (user, self.answer) if self.answer is not None else (user,)
+
+
+# An explicit continuation can return to the most recent case for that task.
+# Naming a task alone should never reinstate an old set of constraints.
+_RESUME = re.compile(
+    r"\b(?:more|additional|further|earlier|previous|back to|resume|continue|"
+    r"review|critique|revise|rework|change|adjust|raise|lower)\b",
+    re.I,
+)
+
+
+def _exchanges(messages: Sequence[Message]) -> list[tuple[_Exchange, tuple[str, ...]]]:
+    """Pair prompts with recorded answers, respecting intervening system messages."""
+    if (
+        not isinstance(messages, Sequence)
+        or isinstance(messages, (str, bytes))
+        or not messages
+    ):
+        raise ValueError("Supply a sequence of chat messages ending in a user turn.")
+    for m in messages:
+        if (
+            not isinstance(m, Mapping)
+            or m.get("role") not in ("user", "assistant", "system", "developer")
+            or not isinstance(m.get("content"), str)
+        ):
+            raise ValueError("Each message needs a supported role and text content.")
+    # Some schema-constrained clients append a final system formatting directive.
+    conversational = [
+        i for i, m in enumerate(messages) if m["role"] in ("assistant", "user")
+    ]
+    if not conversational:
+        raise ValueError("Include a nonempty user message.")
+    last = conversational[-1]
+    if messages[last]["role"] != "user" or not messages[last]["content"].strip():
+        raise ValueError("End the conversation with a nonempty user message.")
+    final_systems = tuple(
+        m["content"] for m in messages if m["role"] in ("system", "developer")
+    )
+
+    exchanges = []
+    systems = []
+    next_turn = dict(zip(conversational, conversational[1:]))
+    for index, message in enumerate(messages):
+        if message["role"] in ("system", "developer"):
+            systems.append(message["content"])
+        elif message["role"] == "user":
+            answer = messages[next_turn[index]] if index != last else None
+            if answer is not None and answer["role"] != "assistant":
+                answer = None
+            exchange = _Exchange(message["content"], answer, _recorded_result(answer))
+            exchanges.append(
+                (exchange, final_systems if index == last else tuple(systems))
+            )
+    return exchanges
+
+
+def _ask_about_design(rule: Rule | None, prompt: str) -> bool:
+    return bool(
+        _EXPLAIN.fullmatch(_words(prompt))
+        or concept_numbers(prompt)
+        or (rule and rule.is_question and rule.is_question(prompt))
+    )
+
+
+def _explain(rule: Rule, question: str, steps: list[_Exchange]) -> Content:
+    """Read a recorded result without creating a new candidate or solver run."""
+    result = steps[-1].result
+    if result is None:
+        return {"question": "Which design case should we run first?"}
+    if numbers := concept_numbers(question):
+        return explain_concepts(result, numbers)
+    if _words(question).removeprefix("please ").startswith("what changed"):
+        runs = [
+            step.result
+            for step in steps
+            if step.result is not None and "question" not in step.result
+        ]
+        if not runs:
+            return {
+                "explanation": "Complete a design case first, then change one input."
+            }
+        return compare_results(runs[-1], runs[-2] if len(runs) >= 2 else None)
+    if (
+        rule.is_question
+        and not _EXPLAIN.fullmatch(_words(question))
+        and rule.is_question(question)
+    ):
+        return rule.answer_question(question, result)
+    if "question" in result:
+        return {"explanation": result["question"]}
+    if rule.explain:
+        return rule.explain(result)
+    return {
+        "explanation": "The task returned the following recorded result.",
+        "evidence": result,
+    }
 
 
 class WorkshopPyBot:
@@ -157,53 +263,58 @@ class WorkshopPyBot:
 
     def complete(self, messages: Sequence[Message]) -> Reply:
         """Answer the latest user turn, using only the supplied conversation."""
-        if (
-            not isinstance(messages, Sequence)
-            or isinstance(messages, (str, bytes))
-            or not messages
-        ):
-            raise ValueError(
-                "Supply a sequence of chat messages ending in a user turn."
-            )
-        for m in messages:
-            if (
-                not isinstance(m, Mapping)
-                or m.get("role") not in ("user", "assistant", "system", "developer")
-                or not isinstance(m.get("content"), str)
-            ):
-                raise ValueError(
-                    "Each message needs a supported role and text content."
-                )
-        # Some schema-constrained clients append a final system formatting directive.
-        conversational = [
-            i for i, m in enumerate(messages) if m["role"] in ("assistant", "user")
-        ]
-        if not conversational:
-            raise ValueError("Include a nonempty user message.")
-        last = conversational[-1]
-        if messages[last]["role"] != "user" or not messages[last]["content"].strip():
-            raise ValueError("End the conversation with a nonempty user message.")
-        final_systems = tuple(
-            m["content"] for m in messages if m["role"] in ("system", "developer")
-        )
-
-        # Reconstruct which task each turn refers to without re-running prior handlers.
-        messages = list(messages)
+        exchanges = _exchanges(messages)
+        # Only accepted design steps enter the history used by responders. Questions,
+        # failed edits and undo are reconstructed identically for HTTP and local chat.
         active: Rule | None = None
-        start = 0
-        systems: list[str] = []
-        matches: list[tuple[Rule, str]] = []
-        reason = ""
-        for index, message in enumerate(messages):
-            if message["role"] in ("system", "developer"):
-                systems.append(message["content"])
+        steps: list[_Exchange] = []
+        cases: dict[str, list[_Exchange]] = {}
+        pending: list[Rule] = []
+        original = ""
+        last = len(exchanges) - 1
+        for index, (exchange, systems) in enumerate(exchanges):
+            prompt = exchange.prompt
+            if _UNDO.fullmatch(_words(prompt)):
+                if active and len(steps) > 1 and steps[-2].result is not None:
+                    steps.pop()
+                    if index == last:
+                        return Reply(
+                            active.name,
+                            "restored previous step",
+                            steps[-1].result,
+                            (active.name,),
+                        )
+                elif index == last:
+                    return Reply(
+                        active.name if active else None,
+                        "no previous step",
+                        {
+                            "question": "There is no earlier step in this task. Which input would you like to change?"
+                        },
+                        (),
+                    )
                 continue
-            if message["role"] != "user":
-                continue
-            prompt = message["content"]
-            if _is_explanation(prompt):
-                continue
-            if len(matches) > 1:
+
+            if _ask_about_design(active, prompt):
+                if index != last:
+                    continue
+                if active is None or not steps or steps[-1].result is None:
+                    return Reply(
+                        None,
+                        "no recorded task result",
+                        {"question": "Which design case should we run first?"},
+                        (),
+                    )
+                return Reply(
+                    active.name,
+                    "recorded task evidence",
+                    _explain(active, prompt, steps),
+                    (active.name,),
+                )
+
+            matches = self._matches(prompt, systems)
+            follow = bool(active and active.follow_up and active.follow_up(prompt))
+            if pending:
                 choice = (
                     _words(prompt)
                     .removeprefix("use ")
@@ -212,90 +323,70 @@ class WorkshopPyBot:
                 )
                 chosen = [
                     r
-                    for r, _ in matches
+                    for r in pending
                     if choice in {_words(t) for t in (r.name, *r.topics)}
                 ]
                 if len(chosen) == 1:
-                    # Run the original request with all of its controls and start
-                    # the selected task's history after the clarification.
-                    messages[index] = {
-                        "role": "user",
-                        "content": messages[start]["content"],
-                    }
-                    active = chosen[0]
-                    reason = "participant resolved the task choice"
-                    matches = [(active, reason)]
-                    start = index
-                    continue
-            matches = self._matches(
-                prompt, final_systems if index == last else tuple(systems)
-            )
-            follow = bool(active and active.follow_up and active.follow_up(prompt))
+                    prompt = original
+                    matches = [(chosen[0], "participant resolved the task choice")]
+                    follow = False
             if follow and all(why == "general task request" for _, why in matches):
-                reason = "follow-up on the preceding task"
-                matches = [(active, reason)]
-            if len(matches) == 1:
-                selected, reason = matches[0]
-                if selected is not active or not follow:
-                    start = index
-                active = selected
-            else:
-                active = None
-                start = index
+                matches = [(active, "follow-up on the preceding task")]
+            if len(matches) > 1:
+                pending = [rule for rule, _ in matches]
+                original = prompt
+                if index == last:
+                    names = tuple(r.name for r in pending)
+                    question = "Which task should I run? " + ", ".join(names) + "."
+                    return Reply(
+                        None, "multiple tasks match", {"question": question}, names
+                    )
+                continue
+            if not matches:
+                if index == last:
+                    choices = {rule.name: rule.description for rule in self.rules}
+                    question = "Which design task should we work on?"
+                    if active:
+                        question = f"Could you rephrase that or name another task? Your {active.name} case is still available."
+                    return Reply(
+                        None,
+                        "no task matched",
+                        {"question": question, "tasks": choices},
+                        (),
+                    )
+                continue
 
-        names = tuple(rule.name for rule, _ in matches)
-        if _is_explanation(messages[last]["content"]):
-            history = _design_history(messages[start:last])
-            result = _last_result(history)
-            if active is None or result is None:
-                return Reply(
-                    None,
-                    "no recorded task result",
-                    {"question": "Which design case should we run first?"},
-                    names,
+            pending = []
+            selected, reason = matches[0]
+            if (
+                exchange.result
+                and exchange.result.get("status") == "clarification needed"
+            ):
+                # A rejected edit must leave the last accepted result available,
+                # even when the prompt named the task again.
+                if active is None:
+                    active = selected
+                continue
+            if selected is not active:
+                follow = bool(
+                    selected.follow_up
+                    and selected.follow_up(prompt)
+                    and _RESUME.search(prompt)
                 )
-            question = messages[last]["content"]
-            if numbers := concept_numbers(question):
-                evidence = explain_concepts(result, numbers)
-            elif _words(question).removeprefix("please ").startswith("what changed"):
-                # Only compare two recorded results within the current task.
-                previous = next(
-                    (
-                        _last_result((m,))
-                        for m in reversed(history[:-1])
-                        if m["role"] == "assistant"
-                    ),
-                    None,
-                )
-                evidence = compare_results(result, previous)
-            elif "question" in result:
-                evidence = {"explanation": result["question"]}
-            elif active.explain:
-                evidence = active.explain(result)
-            else:
-                evidence = {
-                    "explanation": "The task returned the following recorded result.",
-                    "evidence": result,
-                }
-            return Reply(active.name, "recorded task evidence", evidence, names)
-        if active is None:
-            if names:
-                question = "Which task should I run? " + ", ".join(names) + "."
-                return Reply(
-                    None, "multiple tasks match", {"question": question}, names
-                )
-            choices = {rule.name: rule.description for rule in self.rules}
-            question = "Which design task should we work on?"
-            return Reply(
-                None, "no task matched", {"question": question, "tasks": choices}, ()
-            )
+            if not follow:
+                cases[selected.name] = []
+            steps = cases.setdefault(selected.name, [])
+            active = selected
+            if index == last:
+                history = tuple(m for step in steps for m in step.messages())
+                turn = Turn(prompt, systems, history)
+                content = active.respond(turn)
+                if not isinstance(content, dict):
+                    raise ValueError(f"Rule {active.name!r} must return a JSON object.")
+                return Reply(active.name, reason, content, (active.name,))
 
-        history = _design_history(messages[start:last])
-        turn = Turn(messages[last]["content"], final_systems, history)
-        content = active.respond(turn)
-        if not isinstance(content, dict):
-            raise ValueError(f"Rule {active.name!r} must return a JSON object.")
-        return Reply(active.name, reason, content, names)
+            steps.append(_Exchange(prompt, exchange.answer, exchange.result))
+        raise ValueError("End the conversation with a nonempty user message.")
 
     def reply(
         self, prompt: str, *, history: Sequence[Message] = (), rule: str | None = None
